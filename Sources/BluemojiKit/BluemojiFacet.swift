@@ -17,11 +17,9 @@ public enum BluemojiFacet {
   /// Extract Bluemoji claims from a post's facets.
   ///
   /// A `blue.moji.richtext.facet` feature is not a first-party Bluesky type, so
-  /// Petrel decodes it into `.unexpected(container)`. The container's shape
-  /// depends on registration: `.unknownType(type, .object(...))` when the
-  /// blue.moji lexicons are unregistered (the default), `.knownType` when
-  /// `PetrelBluemojiLexicons.register()` has run, or a bare `.object` when
-  /// constructed in memory.
+  /// Petrel decodes it into `.unexpected(unknown)`. `ATProtocolUnknown` holds a
+  /// typed `BlueMojiRichtextFacet` when `PetrelBluemojiLexicons.register()` has
+  /// run, or raw `ATProtoData` otherwise.
   public static func claims(in facets: [AppBskyRichtextFacet]) -> [BluemojiClaim] {
     var claims: [BluemojiClaim] = []
     for facet in facets {
@@ -37,29 +35,14 @@ public enum BluemojiFacet {
     return claims
   }
 
-  private static func didAndName(from container: ATProtocolValueContainer) -> (String, String)? {
-    switch container {
-    case let .unknownType(typeValue, inner):
-      guard typeValue == type, case let .object(fields) = inner else { return nil }
-      return didAndName(fromRaw: fields, checkType: false)
-    case let .knownType(value):
-      guard let typed = value as? BlueMojiRichtextFacet else { return nil }
+  private static func didAndName(from container: ATProtocolUnknown) -> (String, String)? {
+    if let typed = container.decoded(BlueMojiRichtextFacet.self) {
       return (typed.did, typed.name)
-    case let .object(fields):
-      return didAndName(fromRaw: fields, checkType: true)
-    default:
-      return nil
     }
-  }
-
-  private static func didAndName(
-    fromRaw fields: [String: ATProtocolValueContainer], checkType: Bool
-  ) -> (String, String)? {
-    if checkType {
-      guard case let .string(typeValue)? = fields["$type"], typeValue == type else { return nil }
-    }
-    guard case let .string(did)? = fields["did"],
-          case let .string(name)? = fields["name"]
+    guard container.typeIdentifier == type,
+          let raw = container.rawData,
+          let did = raw["did"]?.stringValue,
+          let name = raw["name"]?.stringValue
     else { return nil }
     return (did, name)
   }

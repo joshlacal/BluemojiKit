@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.4
 import PackageDescription
 
 let package = Package(
@@ -6,8 +6,8 @@ let package = Package(
   platforms: [.iOS(.v18), .macOS(.v15)],
   products: [.library(name: "BluemojiKit", targets: ["BluemojiKit"])],
   dependencies: [
-    .package(url: "https://github.com/joshlacal/Petrel.git", from: "1.0.1"),
-    .package(url: "https://github.com/joshlacal/PetrelBluemoji.git", from: "0.1.0"),
+    .package(url: "https://github.com/joshlacal/Petrel.git", branch: "agy/petrel-unknown-redesign"),
+    .package(url: "https://github.com/joshlacal/PetrelBluemoji.git", branch: "agy/petrel-unknown-redesign"),
     .package(url: "https://github.com/joshlacal/AdaptiveGlyphKit.git", from: "0.1.0"),
   ],
   targets: [

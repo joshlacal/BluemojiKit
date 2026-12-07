@@ -12,11 +12,11 @@ struct FacetDetectionTests {
     did: String = "did:plc:x", name: String = ":blobcat:",
     start: Int = 3, end: Int = 12
   ) -> AppBskyRichtextFacet {
-    let object = ATProtocolValueContainer.object([
+    let object = ATProtocolUnknown.data(.object([
       "$type": .string(type),
       "did": .string(did),
       "name": .string(name),
-    ])
+    ]))
     return AppBskyRichtextFacet(
       index: AppBskyRichtextFacet.ByteSlice(byteStart: start, byteEnd: end),
       features: [.unexpected(object)])

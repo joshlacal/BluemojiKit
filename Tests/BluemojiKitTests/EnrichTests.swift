@@ -57,10 +57,10 @@ struct EnrichTests {
   static func facet() -> AppBskyRichtextFacet {
     AppBskyRichtextFacet(
       index: AppBskyRichtextFacet.ByteSlice(byteStart: 3, byteEnd: 10),
-      features: [.unexpected(.object([
+      features: [.unexpected(.data(.object([
         "$type": .string("blue.moji.richtext.facet"),
         "did": .string(did), "name": .string(":test1:"),
-      ]))])
+      ])))])
   }
 
   @Test("splices a glyph over the alias on success")

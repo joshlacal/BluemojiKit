@@ -52,7 +52,7 @@ struct FacetDecodeTests {
         png_128: nil, webp_128: nil, gif_128: nil, apng_128: nil, lottie: nil)))
     let facet = AppBskyRichtextFacet(
       index: AppBskyRichtextFacet.ByteSlice(byteStart: 10, byteEnd: 17),
-      features: [.unexpected(.knownType(typed))])
+      features: [.unexpected(.record(typed))])
     let claims = BluemojiFacet.claims(in: [facet])
     #expect(claims == [BluemojiClaim(
       did: "did:plc:kmzpsik7s5y5fwu7nnkngfx4", name: ":test1:",
