@@ -4,4 +4,4 @@ Resolve, verify and render Bluemoji custom emoji in Swift apps.
 
 ## Overview
 
-BluemojiKit is a Swift package for iOS 18 and macOS 15, part of the Catbird / Petrel family. Source and issues live at [github.com/joshlacal/BluemojiKit](https://github.com/joshlacal/BluemojiKit).
+Use ``BluemojiRenderer`` to enrich post text that carries Bluemoji facets. Give the renderer the text used to compute the facet offsets, its attributed form, and your app’s adult-content preference. To select the emoji service or maximum image dimension, pass a ``BluemojiConfiguration`` when you create the renderer.
