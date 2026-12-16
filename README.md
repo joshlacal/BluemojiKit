@@ -12,7 +12,7 @@ dependencies: [
 ]
 ```
 
-The manifest on `main` requires `Petrel` 1.x (starting at `1.0.1`), `PetrelBluemoji` (from `0.1.0`), and `AdaptiveGlyphKit` (from `0.1.0`). If your app also declares `Petrel`, its version requirement must overlap that range. If your app decodes generic repository responses that may contain `blue.moji.*` records directly, call `PetrelBluemojiLexicons.register()` once at startup. [Package manifest](Package.swift)
+The [1.0.1 manifest](https://github.com/joshlacal/BluemojiKit/blob/1.0.1/Package.swift) requires `Petrel` 1.x (starting at `1.0.1`), `PetrelBluemoji` (from `0.1.0`), and `AdaptiveGlyphKit` (from `0.1.0`). If your app also declares `Petrel`, its version requirement must overlap that range. If your app decodes generic repository responses that may contain `blue.moji.*` records directly, call `PetrelBluemojiLexicons.register()` once at startup.
 
 ## Render a post
 
