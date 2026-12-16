@@ -1,6 +1,6 @@
 # BluemojiKit
 
-Use BluemojiKit to display verified custom emoji in a post’s attributed text. This revision requires Swift 6.4, Petrel 3.1.0 or later in the 3.x series, and PetrelBluemoji 0.2.x. It supports iOS 18 and macOS 15 or later.
+Use BluemojiKit to display verified custom emoji in a post’s attributed text. The package requires Swift 6 and supports iOS 18 and macOS 15 or later.
 
 ## Render a post
 
@@ -26,6 +26,10 @@ func renderPost(
 ```
 
 The renderer looks up each emoji claim on the configured AppView (the service that indexes emoji records). The default host is `https://moji.blue`. When an item verifies and its image can be rendered, the renderer replaces the alias with an adaptive image glyph. Unresolved and filtered items keep their original text. Set `allowAdult` from your app’s content preference.
+
+## Develop with Petrel 3
+
+The development version requires Swift 6.4 and Petrel 3.x starting at 3.1.0. Its [manifest](Package.swift) pins a [PetrelBluemoji revision](https://github.com/joshlacal/PetrelBluemoji/commit/ec8ed114ebb413bd9a1d41b2de35149076186582) with matching emoji types. Use a revision requirement for BluemojiKit while testing this version. Once PetrelBluemoji 0.2.0 is published, switch to a version requirement and verify clean resolution before tagging BluemojiKit.
 
 ## API reference
 
