@@ -7,18 +7,19 @@ cd "$(dirname "$0")/.."
 SCHEME="BluemojiKit"
 MODULE="bluemojikit"
 BASE_PATH="BluemojiKit"
-DEST='generic/platform=macOS'
-export PETREL_LOCAL_INTEGRATION=0  # resolve dependencies from their remotes, as CI does
+export PETREL_LOCAL_INTEGRATION=0
 
-rm -r .build/docs _site 2>/dev/null || true
-xcodebuild docbuild -scheme "$SCHEME" -destination "$DEST" \
-  -derivedDataPath .build/docs -skipPackagePluginValidation
+# Build public symbols with SwiftPM, just as for a package consumer. Xcode's
+# dependency warning overrides and interactive macro prompts break headless builds.
+xcrun swift package dump-symbol-graph --minimum-access-level public
+# Swift Build uses .build/out, while the native builder uses a platform triple.
+graph=$(find .build -path "*/symbolgraph/$SCHEME.symbols.json" -print -quit)
+test -s "$graph" || { echo "error: no public symbol graph for $SCHEME" >&2; exit 1; }
 
-archive=$(find .build/docs -name "$SCHEME.doccarchive" -type d | head -1)
-test -n "$archive" || { echo "no $SCHEME.doccarchive found" >&2; exit 1; }
-
-xcrun docc process-archive transform-for-static-hosting "$archive" \
-  --output-path _site --hosting-base-path "$BASE_PATH"
+xcrun docc convert "Sources/$SCHEME/$SCHEME.docc" \
+  --additional-symbol-graph-dir "$(dirname "$graph")" \
+  --transform-for-static-hosting --hosting-base-path "$BASE_PATH" \
+  --output-path _site
 
 cat > _site/index.html <<HTML
 <!doctype html>
