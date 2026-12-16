@@ -1,6 +1,6 @@
 # BluemojiKit
 
-Use BluemojiKit to display verified custom emoji in a post’s attributed text. The package requires Swift 6 and supports iOS 18 and macOS 15 or later.
+Use BluemojiKit to display verified custom emoji in a post’s attributed text. This revision requires Swift 6.4, Petrel 3.1.0 or later in the 3.x series, and PetrelBluemoji 0.2.x. It supports iOS 18 and macOS 15 or later.
 
 ## Render a post
 
