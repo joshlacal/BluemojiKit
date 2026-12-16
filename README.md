@@ -1,10 +1,10 @@
 # BluemojiKit
 
-Use BluemojiKit to display verified custom emoji in a post’s attributed text. The package requires Swift 6 and supports iOS 18 and macOS 15 or later.
+Use BluemojiKit to display verified custom emoji in a post’s attributed text. The package supports iOS 18 and macOS 15 or later.
 
-## Add BluemojiKit to your app
+## Install BluemojiKit 1.0.1 with Petrel 1
 
-Add `https://github.com/joshlacal/BluemojiKit.git` (from `1.0.1`) as a Swift package dependency and link the `BluemojiKit` product to your target:
+The published 1.0.1 release uses Swift tools 6.0. Add the package to your dependencies and link the `BluemojiKit` product to your target.
 
 ```swift
 dependencies: [
@@ -39,9 +39,13 @@ func renderPost(
 
 The renderer looks up each emoji claim on the configured AppView (the service that indexes emoji records). The default host is `https://moji.blue`. When an item verifies and its image can be rendered, the renderer replaces the alias with an adaptive image glyph. Unresolved and filtered items keep their original text. Set `allowAdult` from your app’s content preference.
 
+## Develop with Petrel 3
+
+The development version requires Xcode 27 or later, Swift 6.4 and Petrel 3.x starting at 3.1.0. Its [manifest](Package.swift) pins a [PetrelBluemoji revision](https://github.com/joshlacal/PetrelBluemoji/commit/ec8ed114ebb413bd9a1d41b2de35149076186582) with matching emoji types. Use a revision requirement for BluemojiKit while testing this version. Once PetrelBluemoji 0.2.0 is published, switch to a version requirement and verify clean resolution before tagging BluemojiKit.
+
 ## API reference
 
-Run `Scripts/build-docs-site.sh` on macOS with Xcode 26 or later to build the reference in `_site/` (Xcode 16.4 DocC crashes on a transitive `jose-swift` CryptoKit extension symbol), or read the [published API reference](https://joshlacal.github.io/BluemojiKit/).
+Read the [published API reference](https://joshlacal.github.io/BluemojiKit/). To build documentation for the development version locally, run `Scripts/build-docs-site.sh` on macOS with Xcode 27 or later. The site is written to `_site/`.
 
 ## License
 

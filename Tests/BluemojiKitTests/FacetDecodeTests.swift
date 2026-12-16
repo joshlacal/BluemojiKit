@@ -9,9 +9,7 @@ struct FacetDecodeTests {
 
   /// The facet exactly as the AppView returns it (from
   /// at://did:plc:kmzpsik7s5y5fwu7nnkngfx4/app.bsky.feed.post/3mqchxbzgqh2k).
-  /// Decoding through Petrel is the real production path: an unregistered
-  /// `$type` decodes as `.unexpected(.unknownType(_, .object(...)))`, not
-  /// `.unexpected(.object(...))`.
+  /// Without registration, Petrel keeps the original object in ATProtocolUnknown.
   private static let liveFacetJSON = Data("""
     {
       "features": [
@@ -43,8 +41,8 @@ struct FacetDecodeTests {
       byteStart: 10, byteEnd: 17)])
   }
 
-  @Test("extracts a claim from a registered (.knownType) facet feature")
-  func extractsClaimFromKnownType() {
+  @Test("extracts a claim from a typed facet feature")
+  func extractsClaimFromTypedRecord() {
     let typed = BlueMojiRichtextFacet(
       did: "did:plc:kmzpsik7s5y5fwu7nnkngfx4", name: ":test1:",
       alt: "test emoji", adultOnly: nil, labels: nil,
@@ -52,7 +50,7 @@ struct FacetDecodeTests {
         png_128: nil, webp_128: nil, gif_128: nil, apng_128: nil, lottie: nil)))
     let facet = AppBskyRichtextFacet(
       index: AppBskyRichtextFacet.ByteSlice(byteStart: 10, byteEnd: 17),
-      features: [.unexpected(.knownType(typed))])
+      features: [.unexpected(.record(typed))])
     let claims = BluemojiFacet.claims(in: [facet])
     #expect(claims == [BluemojiClaim(
       did: "did:plc:kmzpsik7s5y5fwu7nnkngfx4", name: ":test1:",
