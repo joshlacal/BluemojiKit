@@ -63,6 +63,28 @@ struct EnrichTests {
       ])))])
   }
 
+  @Test("mismatched, overlapping and mid-character claims never perform a lookup")
+  func invalidRanges() async {
+    StubURLProtocol.handler = { _ in
+      Issue.record("Unsafe claim reached the network")
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let facet = Self.facet()
+    let tag = AppBskyRichtextFacet(
+      index: .init(byteStart: 2, byteEnd: 5),
+      features: [.appBskyRichtextFacetTag(.init(tag: "hi"))])
+    let mixed = AppBskyRichtextFacet(index: facet.index, features: facet.features + tag.features)
+    let samples = [
+      ("hi :other:", [facet]), ("😸:test1:", [facet]), ("hi :test1:", [facet, tag]),
+      ("hi :test1:", [mixed]), ("hi :test1:", [facet, facet]),
+    ]
+    for (text, facets) in samples {
+      let output = await renderer.enrich(AttributedString(text), text: text, facets: facets, allowAdult: false)
+      #expect(String(output.characters) == text)
+    }
+  }
+
   @Test("splices a glyph over the alias on success")
   func splices() async {
     StubURLProtocol.handler = { url in

@@ -53,6 +53,12 @@ struct BluemojiCatalogTests {
       guard query("repo") == did, query("reverse") == "true" else { break }
       return (200, Data("{\"items\":[\(fixture)]}".utf8))
     case "blue.moji.collection.getItem":
+      if query("name") == ":café:", query("repo") == did {
+        let international = fixture.replacingOccurrences(of: "/test1", with: "/xn--caf-dma")
+          .replacingOccurrences(of: ":test1:", with: ":café:")
+        let source = uri.replacingOccurrences(of: "/test1", with: "/xn--caf-dma")
+        return (200, Data("{\"uri\":\"\(source)\",\"item\":\(international)}".utf8))
+      }
       if url.host == "throttled.test" { return (429, Data()) }
       if url.host == "removed.test" { return (410, Data()) }
       guard query("repo") == did, ["test1", ":test1:"].contains(query("name") ?? "") else { break }
@@ -111,6 +117,45 @@ struct BluemojiCatalogTests {
     #expect(claim.record?.uri.recordKey == "nagi_legacy")
     #expect(claim.byteEnd == 9)
     #expect(BluemojiRenderer.decodeItem(EnrichTests.getItemJSON(adult: false), record: claim.record) == nil)
+  }
+
+  @Test func internationalReferencesRoundTrip() async throws {
+    let client = catalog()
+    let item = try await client.item(did: Self.did, name: ":café:")
+    let embed = try #require(item.stickerEmbed)
+    let sticker = try await client.sticker(from: embed)
+    #expect(sticker == item)
+    let wire = try JSONEncoder().encode(item.facet(byteStart: 5))
+    let facet = try JSONDecoder().decode(AppBskyRichtextFacet.self, from: wire)
+    let claim = try #require(BluemojiFacet.claims(in: [facet]).first)
+    #expect(claim.byteStart == 5 && claim.byteEnd == 12)
+    #expect(claim.record?.uri.recordKey == "xn--caf-dma")
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [CatalogProtocol.self]
+    let renderer = BluemojiRenderer(session: URLSession(configuration: config))
+    let text = "😸 :café:"
+    let rendered = await renderer.enrich(AttributedString(text), text: text, facets: [facet], allowAdult: false)
+    #expect(String(rendered.characters) != text)
+    let forged = String(decoding: try JSONEncoder().encode(embed), as: UTF8.self)
+      .replacingOccurrences(of: "xn--caf-dma", with: "xn--other")
+    let differentKey = try JSONDecoder().decode(ATProtocolUnknown.self, from: Data(forged.utf8))
+    await #expect(throws: BluemojiError.self) { try await client.sticker(from: differentKey) }
+  }
+
+  @Test func labelsInRawOrTypedClaimsPreventDisplay() async throws {
+    let client = catalog()
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let embed = try #require(item.stickerEmbed)
+    let sticker = String(decoding: try JSONEncoder().encode(embed), as: UTF8.self)
+    let facet = String(decoding: try JSONEncoder().encode(item.facet(byteStart: 0)), as: UTF8.self)
+    for field in [#""labels":[{"val":"warn"}]"#, #""adultOnly":true"#] {
+      let labeled = sticker.replacingOccurrences(of: #""sticker":{"#, with: #""sticker":{\#(field),"#)
+      let blocked = try JSONDecoder().decode(ATProtocolUnknown.self, from: Data(labeled.utf8))
+      await #expect(throws: BluemojiError.self) { try await client.sticker(from: blocked) }
+      let updated = facet.replacingOccurrences(of: #""adultOnly":false"#, with: field)
+      let incoming = try JSONDecoder().decode(AppBskyRichtextFacet.self, from: Data(updated.utf8))
+      #expect(BluemojiFacet.claims(in: [incoming]).isEmpty)
+    }
   }
 
   @Test func verifySticker() async throws {

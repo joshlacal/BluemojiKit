@@ -51,20 +51,24 @@ public actor BluemojiRenderer {
     facets: [AppBskyRichtextFacet],
     allowAdult: Bool
   ) async -> AttributedString {
-    let claims = BluemojiFacet.claims(in: facets)
-    guard !claims.isEmpty else { return base }
+    let claims = BluemojiFacet.claims(in: facets, allowAdult: allowAdult)
+    guard !claims.isEmpty, String(base.characters).utf8.elementsEqual(text.utf8) else { return base }
 
     struct Replacement { let charStart: Int; let charEnd: Int; let run: AttributedString }
     var replacements: [Replacement] = []
 
     for claim in claims {
-      guard let item = await verify(did: claim.did, name: claim.name, record: claim.record) else { continue }
+      guard let cStart = Self.characterOffset(claim.byteStart, in: text),
+            let cEnd = Self.characterOffset(claim.byteEnd, in: text), cStart < cEnd,
+            text.utf8.dropFirst(claim.byteStart).prefix(claim.byteEnd - claim.byteStart)
+              .elementsEqual(claim.name.utf8),
+            facets.lazy.filter({ $0.index.byteStart < claim.byteEnd && $0.index.byteEnd > claim.byteStart })
+              .prefix(2).count == 1,
+            let item = await verify(did: claim.did, name: claim.name, record: claim.record)
+      else { continue }
       if item.adultOnly && !allowAdult { continue }            // gate → keep :alias:
       guard let glyph = await glyph(for: item),
-            let run = AttributedString(adaptiveImageGlyph: glyph),
-            let cStart = Self.characterOffset(claim.byteStart, in: text),
-            let cEnd = Self.characterOffset(claim.byteEnd, in: text),
-            cStart < cEnd
+            let run = AttributedString(adaptiveImageGlyph: glyph)
       else { continue }
       replacements.append(Replacement(charStart: cStart, charEnd: cEnd, run: run))
     }
@@ -116,7 +120,7 @@ public actor BluemojiRenderer {
     components?.path = "/xrpc/blue.moji.collection.getItem"
     components?.queryItems = [
       URLQueryItem(name: "repo", value: did),
-      URLQueryItem(name: "name", value: record?.uri.recordKey ?? name),
+      URLQueryItem(name: "name", value: BluemojiCatalog.lookupName(name, key: record?.uri.recordKey)),
     ]
     guard let url = components?.url else { return .resolved(nil) }  // malformed → authoritative absent
 

@@ -29,6 +29,13 @@ public struct BluemojiCatalog: Sendable {
   let configuration: BluemojiConfiguration
   let session: URLSession
 
+  // getItem consumes an alias and derives its record key. Literal xn-- keys
+  // are reserved and fail validation. Keep historical noncanonical keys intact.
+  static func lookupName(_ name: String, key: String?) -> String {
+    guard let key, !key.hasPrefix("xn--") else { return name }
+    return key
+  }
+
   private struct Lookup: Hashable, Sendable {
     let host: URL
     let did: String
@@ -108,6 +115,7 @@ public struct BluemojiCatalog: Sendable {
           group.addTask {
             do {
               let item = try await resolve(did: ref.uri.authority, name: ref.name, key: key, allowAdult: allowAdult)
+              guard item.reference.uri == ref.uri else { throw BluemojiError.unavailable }
               return (index, .success(item))
             } catch {
               return (index, .failure(error))
@@ -141,7 +149,7 @@ public struct BluemojiCatalog: Sendable {
     let lookup = Lookup(host: configuration.host, did: did, name: name, key: key)
     let item = try await caches.records.value(for: lookup) {
       let output: BlueMojiCollectionGetItem.Output = try await read(
-        BlueMojiCollectionGetItem.typeIdentifier, ["repo": did, "name": key])
+        BlueMojiCollectionGetItem.typeIdentifier, ["repo": did, "name": Self.lookupName(name, key: key)])
       guard let item = BluemojiItem(output.item, host: configuration.host),
             output.uri == item.reference.uri, item.did == did, item.name == name
       else { throw BluemojiError.unavailable }
@@ -161,10 +169,15 @@ public struct BluemojiCatalog: Sendable {
     switch embed.typeIdentifier {
     case BlueMojiEmbedSticker.typeIdentifier:
       let claim = try embed.decode(as: BlueMojiEmbedSticker.self).sticker
+      guard BluemojiFacet.allowsDisplay(claim.extraFields, allowAdult: allowAdult) else {
+        throw BluemojiError.unavailable
+      }
       (did, name, record) = (claim.did.didString(), claim.name, claim.record)
     case BlueMojiEmbedSticker.View.typeIdentifier:
       let view = try embed.decode(as: BlueMojiEmbedSticker.View.self).sticker
-      guard let ref = view.record, view.labels?.isEmpty != false else { throw BluemojiError.unavailable }
+      guard let ref = view.record, view.labels?.isEmpty != false,
+            BluemojiFacet.allowsDisplay(view.extraFields, allowAdult: allowAdult)
+      else { throw BluemojiError.unavailable }
       (did, name, record) = (ref.uri.authority, view.name, ref)
     default:
       throw BluemojiError.unavailable
