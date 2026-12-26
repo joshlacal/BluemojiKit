@@ -1,0 +1,179 @@
+import Foundation
+import ImageIO
+import Petrel
+import PetrelBluemoji
+
+public struct BluemojiPage: Sendable {
+  public let items: [BluemojiItem]
+  public let cursor: String?
+}
+
+public enum BluemojiError: Error, LocalizedError {
+  case unavailable, invalidName, missingAlt, invalidImage, tooLarge, uploadFailed, accountChanged
+
+  public var errorDescription: String? {
+    switch self {
+    case .unavailable: "This Bluemoji isn’t available."
+    case .invalidName: "Use 1–64 letters (a–z), numbers, dots, underscores or hyphens. Start and end with a letter or number. Don’t use two hyphens in positions 3 and 4."
+    case .missingAlt: "Add a description of your image."
+    case .invalidImage: "Choose a readable image."
+    case .tooLarge: "This image is too large. Choose a smaller or simpler image."
+    case .uploadFailed: "Couldn’t create this Bluemoji. Check your account permissions and try an unused name."
+    case .accountChanged: "Your active account has changed. Try again."
+    }
+  }
+}
+
+/// Public, unauthenticated AppView reads. Writes go directly to the account's PDS.
+public struct BluemojiCatalog: Sendable {
+  let configuration: BluemojiConfiguration
+  let session: URLSession
+
+  public init(configuration: BluemojiConfiguration = .default, session: URLSession = .shared) {
+    self.configuration = configuration
+    self.session = session
+  }
+
+  /// An empty query browses the requested account, or weekly trending items.
+  public func search(
+    query: String, repo: String? = nil, cursor: String? = nil, allowAdult: Bool = false
+  ) async throws -> BluemojiPage {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if q.isEmpty {
+      if let repo { return try await collection(repo: repo, cursor: cursor, allowAdult: allowAdult) }
+      return try await trending(allowAdult: allowAdult)
+    }
+    let output: BlueMojiCollectionSearchItems.Output = try await read(
+      BlueMojiCollectionSearchItems.typeIdentifier,
+      ["q": String(q.prefix(100)), "repo": repo, "cursor": cursor, "limit": "50"])
+    return page(output.items, cursor: output.cursor, allowAdult: allowAdult)
+  }
+
+  public func collection(
+    repo: String, cursor: String? = nil, allowAdult: Bool = false
+  ) async throws -> BluemojiPage {
+    let output: BlueMojiCollectionListCollection.Output = try await read(
+      BlueMojiCollectionListCollection.typeIdentifier,
+      ["repo": repo, "cursor": cursor, "reverse": "true", "limit": "50"])
+    return page(output.items, cursor: output.cursor, allowAdult: allowAdult)
+  }
+
+  private func page(
+    _ views: [BlueMojiCollectionItem.ItemView], cursor: String?, allowAdult: Bool
+  ) -> BluemojiPage {
+    var seen = Set<String>()
+    let items = views.compactMap { view -> BluemojiItem? in
+      guard allowAdult || view.adultOnly != true, let item = BluemojiItem(view, host: configuration.host),
+            seen.insert(item.id).inserted else { return nil }
+      return item
+    }
+    return BluemojiPage(items: items, cursor: cursor)
+  }
+
+  // Trending returns reaction references without sticker metadata. Hydrate a
+  // small, bounded window in parallel and preserve the server's ranking.
+  private func trending(allowAdult: Bool) async throws -> BluemojiPage {
+    let output: BlueMojiFeedGetTrending.Output = try await read(
+      BlueMojiFeedGetTrending.typeIdentifier, ["limit": "12"])
+    let items = await withTaskGroup(of: (Int, BluemojiItem?).self) { group in
+      for (index, row) in output.items.prefix(12).enumerated() {
+        let ref = row.emoji
+        guard allowAdult || ref.adultOnly != true,
+              ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
+              let key = ref.uri.recordKey else { continue }
+        group.addTask {
+          let item = try? await resolve(did: ref.uri.authority, name: ref.name, key: key, allowAdult: allowAdult)
+          return (index, item)
+        }
+      }
+      var results = [(Int, BluemojiItem?)]()
+      for await result in group { results.append(result) }
+      return results.sorted { $0.0 < $1.0 }.compactMap(\.1)
+    }
+    try Task.checkCancellation()
+    return BluemojiPage(items: items, cursor: nil)
+  }
+
+  public func item(did: String, name: String, allowAdult: Bool = false) async throws -> BluemojiItem {
+    try await resolve(did: did, name: name, key: name, allowAdult: allowAdult)
+  }
+
+  private func resolve(
+    did: String, name: String, key: String, allowAdult: Bool
+  ) async throws -> BluemojiItem {
+    let output: BlueMojiCollectionGetItem.Output = try await read(
+      BlueMojiCollectionGetItem.typeIdentifier, ["repo": did, "name": key])
+    guard let item = BluemojiItem(output.item, host: configuration.host),
+          output.uri == item.reference.uri, item.did == did, item.name == name,
+          allowAdult || !item.adultOnly else { throw BluemojiError.unavailable }
+    return item
+  }
+
+  /// Ignore self-reported media and moderation fields. Resolve the exact record
+  /// when a strong reference exists (including legacy non-alias record keys).
+  public func sticker(from embed: ATProtocolUnknown, allowAdult: Bool = false) async throws -> BluemojiItem {
+    let did: String
+    let name: String
+    let record: ComAtprotoRepoStrongRef?
+    switch embed.typeIdentifier {
+    case BlueMojiEmbedSticker.typeIdentifier:
+      let claim = try embed.decode(as: BlueMojiEmbedSticker.self).sticker
+      (did, name, record) = (claim.did.didString(), claim.name, claim.record)
+    case BlueMojiEmbedSticker.View.typeIdentifier:
+      let view = try embed.decode(as: BlueMojiEmbedSticker.View.self).sticker
+      guard let ref = view.record, view.labels?.isEmpty != false else { throw BluemojiError.unavailable }
+      (did, name, record) = (ref.uri.authority, view.name, ref)
+    default:
+      throw BluemojiError.unavailable
+    }
+    if let record {
+      guard record.uri.collection == BlueMojiCollectionItem.typeIdentifier,
+            record.uri.authority == did, record.uri.recordKey != nil else { throw BluemojiError.unavailable }
+    }
+    let item = try await resolve(
+      did: did, name: name, key: record?.uri.recordKey ?? name, allowAdult: allowAdult)
+    guard item.stickerURL != nil,
+          record == nil || (record?.uri == item.reference.uri && record?.cid == item.reference.cid)
+    else { throw BluemojiError.unavailable }
+    return item
+  }
+
+  /// Download a raster rendition for a local canvas or attachment.
+  public func imageData(for item: BluemojiItem, sticker: Bool = false) async throws -> Data {
+    guard let url = sticker ? item.stickerURL : item.imageURL,
+          url.host == configuration.host.host, url.scheme == configuration.host.scheme,
+          url.port == configuration.host.port else { throw BluemojiError.unavailable }
+    return try await rasterData(url, sticker: sticker)
+  }
+
+  func rasterData(_ url: URL, sticker: Bool) async throws -> Data {
+    let data = try await download(url, maximumBytes: sticker ? 512_000 : 262_144)
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = metadata[kCGImagePropertyPixelWidth] as? Int,
+          let height = metadata[kCGImagePropertyPixelHeight] as? Int,
+          (1...1024).contains(width), (1...1024).contains(height)
+    else { throw BluemojiError.invalidImage }
+    return data
+  }
+
+  private func read<T: Decodable>(_ method: String, _ params: [String: String?]) async throws -> T {
+    let url = configuration.host.appending(path: "xrpc").appending(component: method)
+      .appending(queryItems: params.compactMapValues { $0 }.map { URLQueryItem(name: $0.key, value: $0.value) })
+    let data = try await download(url, maximumBytes: 2_000_000)
+    return try JSONDecoder().decode(T.self, from: data)
+  }
+
+  private func download(_ url: URL, maximumBytes: Int) async throws -> Data {
+    let (bytes, response) = try await session.bytes(from: url)
+    guard let response = response as? HTTPURLResponse, response.statusCode == 200
+    else { throw BluemojiError.unavailable }
+    guard response.expectedContentLength <= maximumBytes else { throw BluemojiError.tooLarge }
+    var data = Data()
+    for try await byte in bytes {
+      guard data.count < maximumBytes else { throw BluemojiError.tooLarge }
+      data.append(byte)
+    }
+    return data
+  }
+}

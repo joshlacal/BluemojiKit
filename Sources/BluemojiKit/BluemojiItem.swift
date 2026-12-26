@@ -1,0 +1,95 @@
+import Foundation
+import Petrel
+import PetrelBluemoji
+
+/// A catalog selection or the result of an authenticated upload. Codable is for
+/// local drafts. Resolve incoming embeds with BluemojiCatalog before using them.
+public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
+  public var id: String { uri }
+  public var uri: String { reference.uri.uriString() }
+  public var cid: String { reference.cid.string }
+  public var did: String { owner.didString() }
+  public let name: String
+  public let alt: String?
+  public let adultOnly: Bool
+
+  let reference: ComAtprotoRepoStrongRef
+  private let owner: DID
+  private let inline: BlueMojiRichtextFacet.Formats_v1
+  private let thumbnail: CIDString
+  private let fullSize: BlueMojiEmbedSticker.Formats_v0?
+  private let host: URL
+
+  public var imageURL: URL { asset(thumbnail) }
+  public var stickerURL: URL? {
+    guard let f = fullSize, let cid = f.png_512 ?? f.webp_512 ?? f.gif_512 ?? f.apng_512 else { return nil }
+    return asset(cid)
+  }
+
+  private func asset(_ cid: CIDString) -> URL {
+    host.appending(path: "img").appending(component: did).appending(component: cid.string)
+  }
+
+  /// Supply the actual byte count if you disambiguate two collections' identical aliases.
+  public func facet(byteStart: Int, byteCount: Int? = nil) -> AppBskyRichtextFacet {
+    let feature = BlueMojiRichtextFacet(
+      did: did, name: name, alt: alt, adultOnly: adultOnly,
+      formats: .blueMojiRichtextFacetFormatsV1(inline),
+      extraFields: reference.uri.recordKey == String(name.dropFirst().dropLast()) ? [:] : [
+        "record": .object(["uri": .string(uri), "cid": .string(cid)])])
+    return AppBskyRichtextFacet(
+      index: .init(byteStart: byteStart, byteEnd: byteStart + (byteCount ?? name.utf8.count)),
+      features: [.unexpected(.record(feature))])
+  }
+
+  /// A standalone post attachment. Inline-only items cannot be attached as stickers.
+  public var stickerEmbed: ATProtocolUnknown? {
+    guard let fullSize, stickerURL != nil else { return nil }
+    return .record(BlueMojiEmbedSticker(sticker: .init(
+      record: reference, did: owner, name: name, alt: alt,
+      formats: .blueMojiEmbedStickerFormatsV0(fullSize))))
+  }
+
+  init?(_ view: BlueMojiCollectionItem.ItemView, host: URL) {
+    guard let uri = view.uri, let cid = view.cid,
+          uri.collection == BlueMojiCollectionItem.typeIdentifier, uri.recordKey != nil,
+          let did = try? DID(didString: uri.authority), view.did == nil || view.did == did,
+          view.name.hasPrefix(":"), view.name.hasSuffix(":"),
+          view.name.count > 2, view.name.utf8.count <= 258,
+          !view.name.dropFirst().dropLast().contains(":"),
+          !view.name.contains(where: { $0.isWhitespace || $0.isNewline })
+    else { return nil }
+
+    let inline: BlueMojiRichtextFacet.Formats_v1
+    switch view.formats {
+    case let .blueMojiCollectionItemFormatsV0(f):
+      inline = .init(png_128: f.png_128?.assetCID, webp_128: f.webp_128?.assetCID,
+                     gif_128: f.gif_128?.assetCID)
+    case let .blueMojiCollectionItemFormatsV1(f):
+      inline = .init(png_128: f.png_128?.assetCID, webp_128: f.webp_128?.assetCID,
+                     gif_128: f.gif_128?.assetCID, apng_128: f.apng_128?.assetCID)
+    case .unexpected:
+      return nil
+    }
+    guard let thumbnail = inline.png_128 ?? inline.webp_128 ?? inline.gif_128 ?? inline.apng_128
+    else { return nil }
+    if case let .blueMojiCollectionItemStickerFormatsV0(f) = view.stickerFormats {
+      fullSize = .init(png_512: f.png_512?.assetCID, webp_512: f.webp_512?.assetCID,
+                       gif_512: f.gif_512?.assetCID, apng_512: f.apng_512?.assetCID)
+    } else {
+      fullSize = nil
+    }
+    owner = did
+    reference = ComAtprotoRepoStrongRef(uri: uri, cid: cid)
+    name = view.name
+    alt = view.alt
+    adultOnly = view.adultOnly == true
+    self.inline = inline
+    self.thumbnail = thumbnail
+    self.host = host
+  }
+}
+
+private extension Blob {
+  var assetCID: CIDString? { ref.map { CIDString($0.cid) } }
+}

@@ -10,7 +10,8 @@ public struct VerifiedItem: Sendable, Equatable {
   public let adultOnly: Bool
   public let png128CID: String?
   public let webp128CID: String?
+  public let animated128CID: String?
 
   /// Preferred inline blob CID (PNG first — simplest to decode).
-  public var inlineCID: String? { png128CID ?? webp128CID }
+  public var inlineCID: String? { png128CID ?? webp128CID ?? animated128CID }
 }

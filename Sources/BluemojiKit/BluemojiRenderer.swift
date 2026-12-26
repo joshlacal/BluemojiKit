@@ -58,7 +58,7 @@ public actor BluemojiRenderer {
     var replacements: [Replacement] = []
 
     for claim in claims {
-      guard let item = await verify(did: claim.did, name: claim.name) else { continue }
+      guard let item = await verify(did: claim.did, name: claim.name, record: claim.record) else { continue }
       if item.adultOnly && !allowAdult { continue }            // gate → keep :alias:
       guard let glyph = await glyph(for: item),
             let run = AttributedString(adaptiveImageGlyph: glyph),
@@ -84,15 +84,17 @@ public actor BluemojiRenderer {
 
   // MARK: Verification
 
-  func verify(did: String, name: String) async -> VerifiedItem? {
-    let key = "\(did)\u{0}\(name)"
+  func verify(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> VerifiedItem? {
+    let key = "\(did)\u{0}\(name)\u{0}\(record?.uri.uriString() ?? "")\u{0}\(record?.cid.string ?? "")"
     if let cached = itemCache.value(forKey: key) { return cached }  // authoritative hit
 
     let outcome: VerifyOutcome
     if let inflight = itemTasks[key] {
       outcome = await inflight.value                               // de-dup concurrent callers
     } else {
-      let task = Task<VerifyOutcome, Never> { await self.performVerify(did: did, name: name) }
+      let task = Task<VerifyOutcome, Never> { await self.performVerify(did: did, name: name, record: record) }
       itemTasks[key] = task
       outcome = await task.value
       itemTasks[key] = nil
@@ -107,12 +109,14 @@ public actor BluemojiRenderer {
     }
   }
 
-  private func performVerify(did: String, name: String) async -> VerifyOutcome {
+  private func performVerify(
+    did: String, name: String, record: ComAtprotoRepoStrongRef?
+  ) async -> VerifyOutcome {
     var components = URLComponents(url: configuration.host, resolvingAgainstBaseURL: false)
     components?.path = "/xrpc/blue.moji.collection.getItem"
     components?.queryItems = [
       URLQueryItem(name: "repo", value: did),
-      URLQueryItem(name: "name", value: name),
+      URLQueryItem(name: "name", value: record?.uri.recordKey ?? name),
     ]
     guard let url = components?.url else { return .resolved(nil) }  // malformed → authoritative absent
 
@@ -121,7 +125,9 @@ public actor BluemojiRenderer {
       let status = (response as? HTTPURLResponse)?.statusCode ?? 0
       switch status {
       case 200:
-        return .resolved(Self.decodeItem(data))                   // decoded item, or nil if unusable
+        guard let item = Self.decodeItem(data, record: record), item.did == did, item.name == name
+        else { return .resolved(nil) }
+        return .resolved(item)
       case 400, 404, 410:
         return .resolved(nil)                                     // authoritative not-found
       default:
@@ -134,24 +140,30 @@ public actor BluemojiRenderer {
 
   /// Decode a `getItem` response body into a ``VerifiedItem``. Returns `nil` if the
   /// body is unusable or the record lacks a concrete `did` (unverifiable).
-  static func decodeItem(_ data: Data) -> VerifiedItem? {
+  static func decodeItem(_ data: Data, record: ComAtprotoRepoStrongRef? = nil) -> VerifiedItem? {
     guard let output = try? JSONDecoder().decode(BlueMojiCollectionGetItem.Output.self, from: data)
     else { return nil }
     let view = output.item
-    guard let did = view.did?.didString(), !did.isEmpty else { return nil }
-    var png: String?, webp: String?
+    guard let did = view.did?.didString(), output.uri.authority == did,
+          output.uri.collection == BlueMojiCollectionItem.typeIdentifier,
+          view.uri == nil || output.uri == view.uri,
+          record == nil || (output.uri == record?.uri && view.cid == record?.cid)
+    else { return nil }
+    var png: String?, webp: String?, animated: String?
     switch view.formats {
     case let .blueMojiCollectionItemFormatsV1(f):
       png = f.png_128?.ref?.cid.string; webp = f.webp_128?.ref?.cid.string
+      animated = f.gif_128?.ref?.cid.string ?? f.apng_128?.ref?.cid.string
     case let .blueMojiCollectionItemFormatsV0(f):
       png = f.png_128?.ref?.cid.string; webp = f.webp_128?.ref?.cid.string
+      animated = f.gif_128?.ref?.cid.string
     case .unexpected:
       break
     }
     return VerifiedItem(
       did: did, name: view.name, alt: view.alt,
       adultOnly: view.adultOnly ?? false,
-      png128CID: png, webp128CID: webp)
+      png128CID: png, webp128CID: webp, animated128CID: animated)
   }
 
   // MARK: Glyph
@@ -180,7 +192,8 @@ public actor BluemojiRenderer {
       .appendingPathComponent("img")
       .appendingPathComponent(item.did)
       .appendingPathComponent(cid)
-    guard let data = try? await session.data(from: url).0 else { return nil }
+    let catalog = BluemojiCatalog(configuration: configuration, session: session)
+    guard let data = try? await catalog.rasterData(url, sticker: false) else { return nil }
     return AdaptiveImageGlyphForge.makeGlyph(
       imageData: data, contentIdentifier: key,
       accessibilityDescription: item.alt ?? item.name,
@@ -191,7 +204,8 @@ public actor BluemojiRenderer {
 
   /// UTF-8 byte offset in `text` → character offset (for `AttributedString` indexing).
   static func characterOffset(_ byteOffset: Int, in text: String) -> Int? {
-    guard let u = text.utf8.index(text.utf8.startIndex, offsetBy: byteOffset, limitedBy: text.utf8.endIndex),
+    guard byteOffset >= 0,
+          let u = text.utf8.index(text.utf8.startIndex, offsetBy: byteOffset, limitedBy: text.utf8.endIndex),
           let c = u.samePosition(in: text) else { return nil }
     return text.distance(from: text.startIndex, to: c)
   }

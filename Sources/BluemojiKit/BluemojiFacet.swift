@@ -9,6 +9,7 @@ public struct BluemojiClaim: Sendable, Equatable {
   public let name: String
   public let byteStart: Int
   public let byteEnd: Int
+  public internal(set) var record: ComAtprotoRepoStrongRef? = nil
 }
 
 public enum BluemojiFacet {
@@ -27,9 +28,18 @@ public enum BluemojiFacet {
         guard case let .unexpected(container) = feature,
               let (did, name) = didAndName(from: container)
         else { continue }
+        let fields = container.decoded(BlueMojiRichtextFacet.self)?.extraFields["record"]
+          ?? container.rawData?["record"]
+        var record: ComAtprotoRepoStrongRef?
+        if let fields {
+          guard let ref = try? fields.decode(as: ComAtprotoRepoStrongRef.self),
+                ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
+                ref.uri.authority == did, ref.uri.recordKey != nil else { continue }
+          record = ref
+        }
         claims.append(BluemojiClaim(
           did: did, name: name,
-          byteStart: facet.index.byteStart, byteEnd: facet.index.byteEnd))
+          byteStart: facet.index.byteStart, byteEnd: facet.index.byteEnd, record: record))
       }
     }
     return claims
