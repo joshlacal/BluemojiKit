@@ -51,7 +51,7 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
   }
 
   init?(_ view: BlueMojiCollectionItem.ItemView, host: URL) {
-    guard let uri = view.uri, let cid = view.cid,
+    guard view.allowsDisplay, let uri = view.uri, let cid = view.cid,
           uri.collection == BlueMojiCollectionItem.typeIdentifier, uri.recordKey != nil,
           let did = try? DID(didString: uri.authority), view.did == nil || view.did == did,
           view.name.hasPrefix(":"), view.name.hasSuffix(":"),
@@ -92,4 +92,16 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
 
 private extension Blob {
   var assetCID: CIDString? { ref.map { CIDString($0.cid) } }
+}
+
+extension BlueMojiCollectionItem.ItemView {
+  // Current AppView projections carry adultOnly. Petrel preserves future fields
+  // and malformed optionals in extraFields. Never silently drop a warning.
+  var allowsDisplay: Bool {
+    guard extraFields["adultOnly"] == nil else { return false }
+    switch extraFields["labels"] {
+    case nil, .array([]): return true
+    default: return false
+    }
+  }
 }

@@ -43,12 +43,18 @@ struct BluemojiCatalogTests {
       guard query("q") == "a&b", query("cursor") == "n+2=" else { break }
       let adult = fixture.replacingOccurrences(of: "false", with: "true")
         .replacingOccurrences(of: "test1", with: "sensitive")
+      let other = fixture.replacingOccurrences(of: did, with: "did:plc:4prkargawaafljpw576fztej")
+      if query("repo") == did {
+        return (200, Data("{\"items\":[\(other),\(fixture)]}".utf8))
+      }
       let historical = fixture.replacingOccurrences(of: "formats_v1", with: "formats_v0")
       return (200, Data("{\"items\":[\(adult),\(historical),\(fixture)],\"cursor\":\"after\"}".utf8))
     case "blue.moji.collection.listCollection":
       guard query("repo") == did, query("reverse") == "true" else { break }
       return (200, Data("{\"items\":[\(fixture)]}".utf8))
     case "blue.moji.collection.getItem":
+      if url.host == "throttled.test" { return (429, Data()) }
+      if url.host == "removed.test" { return (410, Data()) }
       guard query("repo") == did, ["test1", ":test1:"].contains(query("name") ?? "") else { break }
       return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(fixture)}".utf8))
     case "blue.moji.feed.getTrending":
@@ -57,6 +63,7 @@ struct BluemojiCatalogTests {
         "formats":{"$type":"blue.moji.richtext.facet#formats_v1","png_128":"\(asset)"}}}]}
         """.utf8))
     case asset:
+      if url.host == "upload.test" { return (404, Data()) }
       return (200, url.host == "large.test" ? Data(count: 512_001) : EnrichTests.samplePNG())
     default:
       break
@@ -77,6 +84,8 @@ struct BluemojiCatalogTests {
     #expect(page.cursor == "after")
     let all = try await catalog().search(query: "a&b", cursor: "n+2=", allowAdult: true)
     #expect(all.items.count == 2)
+    let scoped = try await catalog().search(query: "a&b", repo: Self.did, cursor: "n+2=")
+    #expect(scoped.items.map(\.did) == [Self.did])
     let own = try await catalog().collection(repo: Self.did)
     #expect(own.items == page.items)
     let trending = try await catalog().search(query: "")
@@ -128,13 +137,17 @@ struct BluemojiCatalogTests {
 
   @Test(arguments: [true, false]) func upload(sticker: Bool) async throws {
     var sizes: [Int] = []
-    let item = try await catalog().publish(
+    var sent = [Data]()
+    let client = catalog(host: "upload.test")
+    let item = try await client.publish(
       did: Self.did, name: " :TEST1: ", alt: " Blue dot ", imageData: EnrichTests.samplePNG(), sticker: sticker,
       uploadBlob: { data in
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
         sizes.append(image.width)
-        return Blob(ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+        sent.append(data)
+        let cid = image.width == 128 ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       }, createRecord: { input in
         #expect(input.collection.description == "blue.moji.collection.item")
         #expect(input.rkey?.description == "test1")
@@ -151,9 +164,69 @@ struct BluemojiCatalogTests {
     #expect(sizes == (sticker ? [128, 512] : [128]))
     #expect((item.stickerEmbed != nil) == sticker)
     #expect(item.uri == Self.uri)
+    let inline = try await client.imageData(for: item)
+    #expect(inline == sent.first)
+    if sticker {
+      let large = try await client.imageData(for: item, sticker: true)
+      #expect(large == sent.last)
+    }
+  }
+
+  @Test func trendingErrorsStayDistinctFromEmptyResults() async throws {
+    let throttled = catalog(host: "throttled.test")
+    await #expect(throws: URLError.self) { try await throttled.search(query: "") }
+    let removed = try await catalog(host: "removed.test").search(query: "")
+    #expect(removed.items.isEmpty)
+  }
+
+  @Test func sharedReadsDeduplicateAndRetryFailures() async throws {
+    actor Count {
+      private(set) var value = 0
+      func increment() -> Int { value += 1; return value }
+    }
+    let count = Count()
+    let cache = BluemojiReadCache<String, Int>(limit: 1, lifetime: .seconds(30))
+    await #expect(throws: URLError.self) {
+      try await cache.value(for: "item") { throw URLError(.timedOut) }
+    }
+    async let first = cache.value(for: "item") { await count.increment() }
+    async let second = cache.value(for: "item") { await count.increment() }
+    let results = try await [first, second]
+    #expect(results == [1, 1])
+    let hit = try await cache.value(for: "item") { await count.increment() }
+    #expect(hit == 1)
+    _ = try await cache.value(for: "other") { await count.increment() }
+    let afterEviction = try await cache.value(for: "item") { await count.increment() }
+    #expect(afterEviction == 3)
+  }
+
+  @Test func resolveAliasBeforePermission() throws {
+    #expect(try BluemojiCatalog.alias("  :HELLO.World_2-a:  ") == "hello.world_2-a")
+    #expect(try BluemojiCatalog.alias("9") == "9")
+    let longest = String(repeating: "a", count: 64)
+    #expect(try BluemojiCatalog.alias(":\(longest):") == longest)
+    for bad in [" ", "::", ":cat face:", "xn--a", "a/b", "𝖆", "K", "wave_", "-cat"] {
+      #expect(throws: BluemojiError.self) { try BluemojiCatalog.alias(bad) }
+    }
+  }
+
+  @Test func unsupportedModerationFieldsPreventDisplay() throws {
+    for label in [#""labels":[{"val":"porn"}]"#, #""labels":{"values":[{"val":"porn"}]}"#, #""adultOnly":"false""#] {
+      let source = Self.fixture.replacingOccurrences(of: #""adultOnly":false"#, with: label)
+      let view = try JSONDecoder().decode(BlueMojiCollectionItem.ItemView.self, from: Data(source.utf8))
+      #expect(BluemojiItem(view, host: BluemojiConfiguration.default.host) == nil)
+      let wire = Data("{\"uri\":\"\(Self.uri)\",\"item\":\(source)}".utf8)
+      #expect(BluemojiRenderer.decodeItem(wire) == nil)
+    }
   }
 
   @Test func validationBeforeNetwork() async {
+    await #expect(throws: BluemojiError.self) {
+      try await catalog().publish(
+        did: Self.did, name: "test1", alt: "  \n ", imageData: EnrichTests.samplePNG(), sticker: false,
+        uploadBlob: { _ in Issue.record("Unexpected upload"); throw BluemojiError.uploadFailed },
+        createRecord: { _ in Issue.record("Unexpected create"); throw BluemojiError.uploadFailed })
+    }
     for name in ["", "a:b", "ab--cd", ".bad", "bad-", String(repeating: "a", count: 65)] {
       #expect(throws: BluemojiError.self) { try BluemojiCatalog.alias(name) }
     }

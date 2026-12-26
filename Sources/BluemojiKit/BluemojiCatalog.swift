@@ -29,9 +29,25 @@ public struct BluemojiCatalog: Sendable {
   let configuration: BluemojiConfiguration
   let session: URLSession
 
+  private struct Lookup: Hashable, Sendable {
+    let host: URL
+    let did: String
+    let name: String
+    let key: String
+  }
+
+  private struct Caches: Sendable {
+    static let shared = Caches()
+    let records = BluemojiReadCache<Lookup, BluemojiItem>(limit: 128, lifetime: .seconds(30))
+    let assets = BluemojiReadCache<URL, Data>(limit: 24, lifetime: .seconds(120))
+  }
+
+  private let caches: Caches
+
   public init(configuration: BluemojiConfiguration = .default, session: URLSession = .shared) {
     self.configuration = configuration
     self.session = session
+    self.caches = session === URLSession.shared ? .shared : Caches()
   }
 
   /// An empty query browses the requested account, or weekly trending items.
@@ -46,7 +62,7 @@ public struct BluemojiCatalog: Sendable {
     let output: BlueMojiCollectionSearchItems.Output = try await read(
       BlueMojiCollectionSearchItems.typeIdentifier,
       ["q": String(q.prefix(100)), "repo": repo, "cursor": cursor, "limit": "50"])
-    return page(output.items, cursor: output.cursor, allowAdult: allowAdult)
+    return page(output.items, repo: repo, cursor: output.cursor, allowAdult: allowAdult)
   }
 
   public func collection(
@@ -55,15 +71,17 @@ public struct BluemojiCatalog: Sendable {
     let output: BlueMojiCollectionListCollection.Output = try await read(
       BlueMojiCollectionListCollection.typeIdentifier,
       ["repo": repo, "cursor": cursor, "reverse": "true", "limit": "50"])
-    return page(output.items, cursor: output.cursor, allowAdult: allowAdult)
+    return page(output.items, repo: repo, cursor: output.cursor, allowAdult: allowAdult)
   }
 
   private func page(
-    _ views: [BlueMojiCollectionItem.ItemView], cursor: String?, allowAdult: Bool
+    _ views: [BlueMojiCollectionItem.ItemView], repo: String?, cursor: String?, allowAdult: Bool
   ) -> BluemojiPage {
+    let requestedDID = repo.flatMap { try? DID(didString: $0) }
     var seen = Set<String>()
     let items = views.compactMap { view -> BluemojiItem? in
       guard allowAdult || view.adultOnly != true, let item = BluemojiItem(view, host: configuration.host),
+            requestedDID == nil || item.did == requestedDID?.didString(),
             seen.insert(item.id).inserted else { return nil }
       return item
     }
@@ -75,22 +93,41 @@ public struct BluemojiCatalog: Sendable {
   private func trending(allowAdult: Bool) async throws -> BluemojiPage {
     let output: BlueMojiFeedGetTrending.Output = try await read(
       BlueMojiFeedGetTrending.typeIdentifier, ["limit": "12"])
-    let items = await withTaskGroup(of: (Int, BluemojiItem?).self) { group in
-      for (index, row) in output.items.prefix(12).enumerated() {
-        let ref = row.emoji
-        guard allowAdult || ref.adultOnly != true,
-              ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
-              let key = ref.uri.recordKey else { continue }
-        group.addTask {
-          let item = try? await resolve(did: ref.uri.authority, name: ref.name, key: key, allowAdult: allowAdult)
-          return (index, item)
+    var items = [BluemojiItem]()
+    var firstError: Error?
+    let candidates = output.items.prefix(12)
+    for start in stride(from: 0, to: candidates.count, by: 4) {
+      try Task.checkCancellation()
+      let batch = candidates.dropFirst(start).prefix(4)
+      let results = await withTaskGroup(of: (Int, Result<BluemojiItem, Error>).self) { group in
+        for (index, row) in batch.enumerated() {
+          let ref = row.emoji
+          guard allowAdult || ref.adultOnly != true,
+                ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
+                let key = ref.uri.recordKey else { continue }
+          group.addTask {
+            do {
+              let item = try await resolve(did: ref.uri.authority, name: ref.name, key: key, allowAdult: allowAdult)
+              return (index, .success(item))
+            } catch {
+              return (index, .failure(error))
+            }
+          }
+        }
+        var results = [(Int, Result<BluemojiItem, Error>)]()
+        for await result in group { results.append(result) }
+        return results.sorted { $0.0 < $1.0 }
+      }
+      for (_, result) in results {
+        switch result {
+        case .success(let item): items.append(item)
+        case .failure(BluemojiError.unavailable): continue
+        case .failure(let error): firstError = firstError ?? error
         }
       }
-      var results = [(Int, BluemojiItem?)]()
-      for await result in group { results.append(result) }
-      return results.sorted { $0.0 < $1.0 }.compactMap(\.1)
     }
     try Task.checkCancellation()
+    if items.isEmpty, let firstError { throw firstError }
     return BluemojiPage(items: items, cursor: nil)
   }
 
@@ -101,16 +138,22 @@ public struct BluemojiCatalog: Sendable {
   private func resolve(
     did: String, name: String, key: String, allowAdult: Bool
   ) async throws -> BluemojiItem {
-    let output: BlueMojiCollectionGetItem.Output = try await read(
-      BlueMojiCollectionGetItem.typeIdentifier, ["repo": did, "name": key])
-    guard let item = BluemojiItem(output.item, host: configuration.host),
-          output.uri == item.reference.uri, item.did == did, item.name == name,
-          allowAdult || !item.adultOnly else { throw BluemojiError.unavailable }
+    let lookup = Lookup(host: configuration.host, did: did, name: name, key: key)
+    let item = try await caches.records.value(for: lookup) {
+      let output: BlueMojiCollectionGetItem.Output = try await read(
+        BlueMojiCollectionGetItem.typeIdentifier, ["repo": did, "name": key])
+      guard let item = BluemojiItem(output.item, host: configuration.host),
+            output.uri == item.reference.uri, item.did == did, item.name == name
+      else { throw BluemojiError.unavailable }
+      return item
+    }
+    guard allowAdult || !item.adultOnly else { throw BluemojiError.unavailable }
     return item
   }
 
-  /// Ignore self-reported media and moderation fields. Resolve the exact record
-  /// when a strong reference exists (including legacy non-alias record keys).
+  /// Fetch only media from the verified source. A labeled AppView projection
+  /// also stays hidden until the client can handle those warnings. Resolve the
+  /// exact record when a strong reference exists, including legacy record keys.
   public func sticker(from embed: ATProtocolUnknown, allowAdult: Bool = false) async throws -> BluemojiItem {
     let did: String
     let name: String
@@ -138,6 +181,14 @@ public struct BluemojiCatalog: Sendable {
     return item
   }
 
+  /// Make the just-published pixels usable while the AppView indexes the record.
+  func seedUpload(_ item: BluemojiItem, inline: Data, sticker: Data?) async {
+    await caches.assets.insert(inline, for: item.imageURL)
+    if let sticker, let url = item.stickerURL {
+      await caches.assets.insert(sticker, for: url)
+    }
+  }
+
   /// Download a raster rendition for a local canvas or attachment.
   public func imageData(for item: BluemojiItem, sticker: Bool = false) async throws -> Data {
     guard let url = sticker ? item.stickerURL : item.imageURL,
@@ -147,7 +198,16 @@ public struct BluemojiCatalog: Sendable {
   }
 
   func rasterData(_ url: URL, sticker: Bool) async throws -> Data {
-    let data = try await download(url, maximumBytes: sticker ? 512_000 : 262_144)
+    let limit = sticker ? 512_000 : 262_144
+    let data = try await caches.assets.value(for: url) {
+      try await checkedRaster(url, limit: limit)
+    }
+    guard data.count <= limit else { throw BluemojiError.tooLarge }
+    return data
+  }
+
+  private func checkedRaster(_ url: URL, limit: Int) async throws -> Data {
+    let data = try await download(url, maximumBytes: limit)
     guard let source = CGImageSourceCreateWithData(data as CFData, nil),
           let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
           let width = metadata[kCGImagePropertyPixelWidth] as? Int,
@@ -166,10 +226,11 @@ public struct BluemojiCatalog: Sendable {
 
   private func download(_ url: URL, maximumBytes: Int) async throws -> Data {
     let (bytes, response) = try await session.bytes(from: url)
-    guard let response = response as? HTTPURLResponse, response.statusCode == 200
-    else { throw BluemojiError.unavailable }
+    guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+    if [400, 404, 410].contains(response.statusCode) { throw BluemojiError.unavailable }
+    guard response.statusCode == 200 else { throw URLError(.badServerResponse) }
     guard response.expectedContentLength <= maximumBytes else { throw BluemojiError.tooLarge }
-    var data = Data()
+    var data = Data(capacity: max(0, Int(response.expectedContentLength)))
     for try await byte in bytes {
       guard data.count < maximumBytes else { throw BluemojiError.tooLarge }
       data.append(byte)

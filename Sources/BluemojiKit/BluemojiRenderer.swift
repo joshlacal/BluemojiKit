@@ -144,7 +144,7 @@ public actor BluemojiRenderer {
     guard let output = try? JSONDecoder().decode(BlueMojiCollectionGetItem.Output.self, from: data)
     else { return nil }
     let view = output.item
-    guard let did = view.did?.didString(), output.uri.authority == did,
+    guard view.allowsDisplay, let did = view.did?.didString(), output.uri.authority == did,
           output.uri.collection == BlueMojiCollectionItem.typeIdentifier,
           view.uri == nil || output.uri == view.uri,
           record == nil || (output.uri == record?.uri && view.cid == record?.cid)

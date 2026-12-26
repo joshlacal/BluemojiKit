@@ -72,13 +72,18 @@ extension BluemojiCatalog {
       stickerFormats: full.map { .blueMojiCollectionItemStickerFormatsV0($0) })
     guard output.uri.recordKey == alias, let item = BluemojiItem(view, host: configuration.host)
     else { throw BluemojiError.uploadFailed }
+    await seedUpload(item, inline: small, sticker: large)
     return item
   }
 
-  /// ASCII subset of RFC 0005. Never silently transliterate a Unicode alias.
-  static func alias(_ raw: String) throws -> String {
-    let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      .trimmingCharacters(in: CharacterSet(charactersIn: ":")).lowercased()
+  /// Validate an upload name before requesting account access. Returns the
+  /// lowercase record key, without wrapping colons. Accepts the ASCII subset
+  /// of RFC 0005. Throws BluemojiError.invalidName for invalid names.
+  public static func alias(_ raw: String) throws -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      .trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+    guard trimmed.utf8.allSatisfy({ $0 < 128 }) else { throw BluemojiError.invalidName }
+    let value = trimmed.lowercased()
     guard (1...64).contains(value.utf8.count),
           value.wholeMatch(of: /[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?/) != nil,
           !value.dropFirst(2).hasPrefix("--") else { throw BluemojiError.invalidName }
