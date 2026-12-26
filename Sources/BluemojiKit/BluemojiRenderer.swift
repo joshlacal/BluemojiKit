@@ -17,25 +17,32 @@ import PetrelBluemoji
 /// Every failure falls back to the `:alias:` text; nothing renders from a
 /// self-attested facet.
 public actor BluemojiRenderer {
-  /// Outcome of a verification attempt: `resolved` is authoritative (a record, or
-  /// a confirmed absence) and is cached; `transientFailure` (network/5xx/429) is
-  /// never cached so a later render retries.
-  private enum VerifyOutcome: Sendable {
-    case resolved(VerifiedItem?)
-    case transientFailure
+  private struct ItemKey: Hashable, Sendable {
+    let did: String
+    let name: String
+    let record: ComAtprotoRepoStrongRef?
+  }
+
+  /// Image bytes can stay unchanged while their accessible description changes.
+  private struct GlyphKey: Hashable {
+    let identifier: String
+    let description: String
   }
 
   private let configuration: BluemojiConfiguration
   private let session: URLSession
-
-  private var itemCache = BoundedCache<String, VerifiedItem?>(limit: 1024)   // "did\u{0}name"
-  private var glyphCache = BoundedCache<String, NSAdaptiveImageGlyph>(limit: 256)  // "did/cid"
-  private var itemTasks: [String: Task<VerifyOutcome, Never>] = [:]
-  private var glyphTasks: [String: Task<NSAdaptiveImageGlyph?, Never>] = [:]
+  private let itemCache: BluemojiReadCache<ItemKey, VerifiedItem>
+  private var glyphCache = BoundedCache<GlyphKey, NSAdaptiveImageGlyph>(limit: 256)
+  private var glyphTasks: [GlyphKey: Task<NSAdaptiveImageGlyph?, Never>] = [:]
 
   public init(configuration: BluemojiConfiguration = .default, session: URLSession = .shared) {
+    self.init(configuration: configuration, session: session, verificationLifetime: .seconds(30))
+  }
+
+  init(configuration: BluemojiConfiguration = .default, session: URLSession, verificationLifetime: Duration) {
     self.configuration = configuration
     self.session = session
+    self.itemCache = BluemojiReadCache(limit: 1024, lifetime: verificationLifetime)
   }
 
   // MARK: Public
@@ -57,15 +64,23 @@ public actor BluemojiRenderer {
     struct Replacement { let charStart: Int; let charEnd: Int; let run: AttributedString }
     var replacements: [Replacement] = []
 
+    // The AppView may not have indexed a recent upload yet. Deduplicate misses
+    // within this post only, so the next render can retry.
+    var missing: Set<ItemKey> = []
     for claim in claims {
+      let key = ItemKey(did: claim.did, name: claim.name, record: claim.record)
       guard let cStart = Self.characterOffset(claim.byteStart, in: text),
             let cEnd = Self.characterOffset(claim.byteEnd, in: text), cStart < cEnd,
             text.utf8.dropFirst(claim.byteStart).prefix(claim.byteEnd - claim.byteStart)
               .elementsEqual(claim.name.utf8),
             facets.lazy.filter({ $0.index.byteStart < claim.byteEnd && $0.index.byteEnd > claim.byteStart })
               .prefix(2).count == 1,
-            let item = await verify(did: claim.did, name: claim.name, record: claim.record)
+            !missing.contains(key)
       else { continue }
+      guard let item = await verify(key) else {
+        missing.insert(key)
+        continue
+      }
       if item.adultOnly && !allowAdult { continue }            // gate → keep :alias:
       guard let glyph = await glyph(for: item),
             let run = AttributedString(adaptiveImageGlyph: glyph)
@@ -91,54 +106,25 @@ public actor BluemojiRenderer {
   func verify(
     did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
   ) async -> VerifiedItem? {
-    let key = "\(did)\u{0}\(name)\u{0}\(record?.uri.uriString() ?? "")\u{0}\(record?.cid.string ?? "")"
-    if let cached = itemCache.value(forKey: key) { return cached }  // authoritative hit
-
-    let outcome: VerifyOutcome
-    if let inflight = itemTasks[key] {
-      outcome = await inflight.value                               // de-dup concurrent callers
-    } else {
-      let task = Task<VerifyOutcome, Never> { await self.performVerify(did: did, name: name, record: record) }
-      itemTasks[key] = task
-      outcome = await task.value
-      itemTasks[key] = nil
-    }
-
-    switch outcome {
-    case let .resolved(item):
-      itemCache.set(item, forKey: key)                            // cache authoritative result
-      return item
-    case .transientFailure:
-      return nil                                                  // do NOT cache; retry later
-    }
+    await verify(ItemKey(did: did, name: name, record: record))
   }
 
-  private func performVerify(
-    did: String, name: String, record: ComAtprotoRepoStrongRef?
-  ) async -> VerifyOutcome {
-    var components = URLComponents(url: configuration.host, resolvingAgainstBaseURL: false)
-    components?.path = "/xrpc/blue.moji.collection.getItem"
-    components?.queryItems = [
-      URLQueryItem(name: "repo", value: did),
-      URLQueryItem(name: "name", value: BluemojiCatalog.lookupName(name, key: record?.uri.recordKey)),
-    ]
-    guard let url = components?.url else { return .resolved(nil) }  // malformed → authoritative absent
-
-    do {
-      let (data, response) = try await session.data(from: url)
-      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-      switch status {
-      case 200:
-        guard let item = Self.decodeItem(data, record: record), item.did == did, item.name == name
-        else { return .resolved(nil) }
-        return .resolved(item)
-      case 400, 404, 410:
-        return .resolved(nil)                                     // authoritative not-found
-      default:
-        return .transientFailure                                  // 5xx, 429, unexpected
-      }
-    } catch {
-      return .transientFailure                                    // offline / DNS / TLS / timeout
+  private func verify(_ key: ItemKey) async -> VerifiedItem? {
+    try? await itemCache.value(for: key) { [configuration, session] in
+      var components = URLComponents(url: configuration.host, resolvingAgainstBaseURL: false)
+      components?.path = "/xrpc/blue.moji.collection.getItem"
+      components?.queryItems = [
+        URLQueryItem(name: "repo", value: key.did),
+        URLQueryItem(name: "name", value: BluemojiCatalog.lookupName(key.name, key: key.record?.uri.recordKey)),
+      ]
+      guard let url = components?.url else { throw BluemojiError.unavailable }
+      // The local HTTP cache must not outlive our verification of labels and identity.
+      let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+      let (data, response) = try await session.data(for: request)
+      guard (response as? HTTPURLResponse)?.statusCode == 200,
+            let item = Self.decodeItem(data, record: key.record), item.did == key.did, item.name == key.name
+      else { throw BluemojiError.unavailable }
+      return item
     }
   }
 
@@ -174,7 +160,8 @@ public actor BluemojiRenderer {
 
   func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
     guard let cid = item.inlineCID, !item.did.isEmpty else { return nil }
-    let key = "\(item.did)/\(cid)"
+    let alt = item.alt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let key = GlyphKey(identifier: "\(item.did)/\(cid)", description: alt.isEmpty ? item.name : alt)
     if let cached = glyphCache.value(forKey: key) { return cached }
 
     let glyph: NSAdaptiveImageGlyph?
@@ -190,7 +177,7 @@ public actor BluemojiRenderer {
     return glyph
   }
 
-  private func performGlyph(item: VerifiedItem, key: String) async -> NSAdaptiveImageGlyph? {
+  private func performGlyph(item: VerifiedItem, key: GlyphKey) async -> NSAdaptiveImageGlyph? {
     guard let cid = item.inlineCID else { return nil }
     let url = configuration.host
       .appendingPathComponent("img")
@@ -199,8 +186,8 @@ public actor BluemojiRenderer {
     let catalog = BluemojiCatalog(configuration: configuration, session: session)
     guard let data = try? await catalog.rasterData(url, sticker: false) else { return nil }
     return AdaptiveImageGlyphForge.makeGlyph(
-      imageData: data, contentIdentifier: key,
-      accessibilityDescription: item.alt ?? item.name,
+      imageData: data, contentIdentifier: key.identifier,
+      accessibilityDescription: key.description,
       maximumDimension: configuration.maximumDimension)
   }
 
