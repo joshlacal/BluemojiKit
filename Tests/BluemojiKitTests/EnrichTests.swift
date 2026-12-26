@@ -151,6 +151,21 @@ struct EnrichTests {
     }
   }
 
+  @Test("removed items lose their glyph after verification expires")
+  func removedItem() async {
+    let renderer = BluemojiRenderer(session: Self.session(), verificationLifetime: .zero)
+    let text = "hi :test1:"
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      return (200, Self.samplePNG())
+    }
+    let first = await renderer.enrich(AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(first.characters) != text)
+    StubURLProtocol.handler = { _ in (404, Data()) }
+    let next = await renderer.enrich(AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(next.characters) == text)
+  }
+
   @Test("a new description for the same image updates its accessibility label")
   func refreshedDescriptions() async throws {
     let renderer = BluemojiRenderer(session: Self.session(), verificationLifetime: .zero)
@@ -162,6 +177,7 @@ struct EnrichTests {
         return (200, Self.samplePNG())
       }
       let item = try #require(await renderer.verify(did: Self.did, name: ":test1:"))
+      #expect(item.alt == alt)
       let glyph = try #require(await renderer.glyph(for: item))
       #expect(glyph.contentDescription == (alt == "  " ? item.name : alt))
     }

@@ -1,4 +1,5 @@
 import AdaptiveGlyphKit
+import CryptoKit
 import Foundation
 import Petrel
 import PetrelBluemoji
@@ -31,6 +32,7 @@ public actor BluemojiRenderer {
 
   private let configuration: BluemojiConfiguration
   private let session: URLSession
+  private let catalog: BluemojiCatalog
   private let itemCache: BluemojiReadCache<ItemKey, VerifiedItem>
   private var glyphCache = BoundedCache<GlyphKey, NSAdaptiveImageGlyph>(limit: 256)
   private var glyphTasks: [GlyphKey: Task<NSAdaptiveImageGlyph?, Never>] = [:]
@@ -42,6 +44,7 @@ public actor BluemojiRenderer {
   init(configuration: BluemojiConfiguration = .default, session: URLSession, verificationLifetime: Duration) {
     self.configuration = configuration
     self.session = session
+    self.catalog = BluemojiCatalog(configuration: configuration, session: session)
     self.itemCache = BluemojiReadCache(limit: 1024, lifetime: verificationLifetime)
   }
 
@@ -183,10 +186,12 @@ public actor BluemojiRenderer {
       .appendingPathComponent("img")
       .appendingPathComponent(item.did)
       .appendingPathComponent(cid)
-    let catalog = BluemojiCatalog(configuration: configuration, session: session)
     guard let data = try? await catalog.rasterData(url, sticker: false) else { return nil }
+    // NSAdaptiveImageGlyph also interns descriptions by identifier. Keep
+    // separate descriptions for the same blob without embedding alt text in IDs.
+    let version = Data(SHA256.hash(data: Data(key.description.utf8))).base64EncodedString()
     return AdaptiveImageGlyphForge.makeGlyph(
-      imageData: data, contentIdentifier: key.identifier,
+      imageData: data, contentIdentifier: "\(key.identifier)/\(version)",
       accessibilityDescription: key.description,
       maximumDimension: configuration.maximumDimension)
   }
