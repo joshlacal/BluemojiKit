@@ -7,6 +7,17 @@ import Testing
 import UniformTypeIdentifiers
 @testable import BluemojiKit
 
+#if canImport(UIKit)
+  import UIKit
+#elseif canImport(AppKit)
+  import AppKit
+#endif
+
+private enum CustomTagAttribute: AttributedStringKey {
+  typealias Value = String
+  static let name = "BluemojiKitTests.CustomTag"
+}
+
 // MARK: - URLProtocol stub
 
 final class StubURLProtocol: URLProtocol {
@@ -97,6 +108,59 @@ struct EnrichTests {
     let out = await renderer.enrich(
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
     #expect(String(out.characters) == "hi \u{FFFC}")
+  }
+
+  @Test("spliced glyph runs preserve base attributes from the replaced alias range")
+  func preservesBaseAttributes() async throws {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let text = "hi :test1:"
+    var base = AttributedString(text)
+
+    #if canImport(UIKit)
+      let font = UIFont.systemFont(ofSize: 20)
+      let color = UIColor.systemBlue
+    #elseif canImport(AppKit)
+      let font = NSFont.systemFont(ofSize: 20)
+      let color = NSColor.systemBlue
+    #endif
+    let paragraphStyle = NSMutableParagraphStyle()
+    paragraphStyle.lineSpacing = 6
+    let link = try #require(URL(string: "https://example.com/emoji"))
+
+    let prefixEnd = base.index(base.startIndex, offsetByCharacters: 3)
+    let aliasMid = base.index(base.startIndex, offsetByCharacters: 6)
+    base[base.startIndex..<prefixEnd].font = font
+    base[base.startIndex..<prefixEnd][CustomTagAttribute.self] = "prefix"
+
+    // Span two runs across the alias range to verify deterministic first-run inheritance.
+    base[prefixEnd..<aliasMid].font = font
+    base[prefixEnd..<aliasMid].foregroundColor = color
+    base[prefixEnd..<aliasMid].paragraphStyle = paragraphStyle
+    base[prefixEnd..<aliasMid].link = link
+    base[prefixEnd..<aliasMid][CustomTagAttribute.self] = "first-alias-run"
+    base[aliasMid..<base.endIndex][CustomTagAttribute.self] = "second-alias-run"
+
+    let out = await renderer.enrich(base, text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(out.characters) == "hi \u{FFFC}")
+
+    let glyphIndex = out.index(out.startIndex, offsetByCharacters: 3)
+    let prefixRun = try #require(out[out.startIndex..<glyphIndex].runs.first)
+    #expect(prefixRun.font == font)
+    #expect(prefixRun[CustomTagAttribute.self] == "prefix")
+
+    let glyphRun = try #require(out[glyphIndex...].runs.first)
+    let glyph = try #require(glyphRun.adaptiveImageGlyph)
+    #expect(glyph.contentDescription == "test1")
+    #expect(glyphRun.font == font)
+    #expect(glyphRun.foregroundColor == color)
+    #expect(glyphRun.paragraphStyle?.lineSpacing == 6)
+    #expect(glyphRun.link == link)
+    #expect(glyphRun[CustomTagAttribute.self] == "first-alias-run")
   }
 
   @Test("adultOnly without allowAdult keeps the alias text")

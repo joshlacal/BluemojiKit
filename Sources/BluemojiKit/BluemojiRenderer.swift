@@ -99,7 +99,11 @@ public actor BluemojiRenderer {
       guard r.charStart >= 0, r.charStart < r.charEnd, r.charEnd <= count else { continue }
       let s = enriched.index(enriched.startIndex, offsetByCharacters: r.charStart)
       let e = enriched.index(enriched.startIndex, offsetByCharacters: r.charEnd)
-      enriched.replaceSubrange(s..<e, with: r.run)
+      var run = r.run
+      if let inherited = enriched[s..<e].runs.first?.attributes {
+        run.mergeAttributes(inherited, mergePolicy: .keepCurrent)
+      }
+      enriched.replaceSubrange(s..<e, with: run)
     }
     return enriched
   }
