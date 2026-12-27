@@ -1,0 +1,41 @@
+name: CI
+
+'on':
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PETREL_LOCAL_INTEGRATION: '0'
+
+jobs:
+  test:
+    name: Swift test
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      # Petrel 3 requires Swift 6.4.
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun swift --version
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          swift test
