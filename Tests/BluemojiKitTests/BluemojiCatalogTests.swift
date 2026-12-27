@@ -246,7 +246,7 @@ struct BluemojiCatalogTests {
     let pixels = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
     var seed: UInt32 = 42
     for pixel in 0..<(512 * 448) where pixel % 512 >= 32 {
-      seed = 1664525 &* seed &+ 1013904223
+      seed = 1_664_525 &* seed &+ 1_013_904_223
       for channel in 0..<3 {
         pixels[4 * pixel + channel] = UInt8(truncatingIfNeeded: seed >> (8 * (channel + 1)))
       }

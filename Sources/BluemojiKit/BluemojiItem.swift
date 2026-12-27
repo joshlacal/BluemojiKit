@@ -90,8 +90,8 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
   }
 }
 
-private extension Blob {
-  var assetCID: CIDString? { ref.map { CIDString($0.cid) } }
+extension Blob {
+  fileprivate var assetCID: CIDString? { ref.map { CIDString($0.cid) } }
 }
 
 extension BlueMojiCollectionItem.ItemView {
