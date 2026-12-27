@@ -74,6 +74,20 @@ The development version requires Xcode 27 or later, Swift 6.4 and Petrel 3.x sta
 
 Read the [published API reference](https://joshlacal.github.io/BluemojiKit/). To build documentation for the development version locally, run `Scripts/build-docs-site.sh` on macOS with Xcode 27 or later. The site is written to `_site/`.
 
+## Formatting and git hooks
+
+Enable the repository pre-commit hook to run `swift format lint --strict` on staged Swift files before committing:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+To auto-format files locally using `.swift-format`:
+
+```bash
+swift format format --in-place Package.swift Sources Tests
+```
+
 ## License
 
 Licensed under either the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
