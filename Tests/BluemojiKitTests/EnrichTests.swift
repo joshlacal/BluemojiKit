@@ -208,4 +208,217 @@ struct EnrichTests {
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
     #expect(String(out.characters) == "hi :test1:")
   }
+
+  static func getItemJSON(name: String, recordKey: String, adult: Bool) -> Data {
+    """
+    {"uri":"at://\(did)/blue.moji.collection.item/\(recordKey)","item":{"$type":"blue.moji.collection.item#itemView","uri":"at://\(did)/blue.moji.collection.item/\(recordKey)","cid":"bafyreigcbejsa3332dexqnqg5t5nx5d46g57u2nndfotuiwjsq3hvsmkfa","did":"\(did)","name":"\(name)","alt":"\(recordKey)","createdAt":"2026-07-08T19:13:10.369Z","formats":{"$type":"blue.moji.collection.item#formats_v1","png_128":{"ref":{"$link":"\(cid)"},"size":21278,"$type":"blob","mimeType":"image/png"}},"adultOnly":\(adult)}}
+    """.data(using: .utf8)!
+  }
+
+  static func facet(name: String, byteStart: Int, byteEnd: Int) -> AppBskyRichtextFacet {
+    AppBskyRichtextFacet(
+      index: AppBskyRichtextFacet.ByteSlice(byteStart: byteStart, byteEnd: byteEnd),
+      features: [.unexpected(.data(.object([
+        "$type": .string("blue.moji.richtext.facet"),
+        "did": .string(did), "name": .string(name),
+      ])))])
+  }
+
+  @Test("enrichCached resolves warm unexpired items synchronously with zero network calls")
+  func enrichCachedHit() async {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let text = "hi :test1:"
+    let warmed = await renderer.enrich(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(warmed.characters) == "hi \u{FFFC}")
+
+    StubURLProtocol.handler = { _ in
+      Issue.record("enrichCached should never perform network calls")
+      return (404, Data())
+    }
+    let cached = renderer.enrichCached(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(cached.isComplete)
+    #expect(String(cached.attributedString.characters) == "hi \u{FFFC}")
+  }
+
+  @Test("enrichCached returns partial replacements and marks incomplete when any claim is uncached")
+  func enrichCachedPartialHit() async {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    _ = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+
+    StubURLProtocol.handler = { _ in
+      Issue.record("enrichCached should never perform network calls")
+      return (404, Data())
+    }
+    let text = "hi :test1: :test2:"
+    let first = Self.facet()
+    let second = Self.facet(name: ":test2:", byteStart: 11, byteEnd: 18)
+    let result = renderer.enrichCached(
+      AttributedString(text), text: text, facets: [first, second], allowAdult: false)
+    #expect(!result.isComplete)
+    #expect(String(result.attributedString.characters) == "hi \u{FFFC} :test2:")
+  }
+
+  @Test("enrichCached treats expired verification as a cache miss")
+  func enrichCachedExpiredMiss() async {
+    let renderer = BluemojiRenderer(session: Self.session(), verificationLifetime: .zero)
+    let text = "hi :test1:"
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let warmed = await renderer.enrich(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(warmed.characters) == "hi \u{FFFC}")
+
+    StubURLProtocol.handler = { _ in
+      Issue.record("enrichCached should never perform network calls")
+      return (404, Data())
+    }
+    let result = renderer.enrichCached(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(!result.isComplete)
+    #expect(String(result.attributedString.characters) == text)
+  }
+
+  @Test("enrichCached enforces allowAdult gating even when an adult glyph is cached")
+  func enrichCachedAdultGating() async {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: true)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let text = "hi :test1:"
+    let warmed = await renderer.enrich(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: true)
+    #expect(String(warmed.characters) == "hi \u{FFFC}")
+
+    StubURLProtocol.handler = { _ in
+      Issue.record("enrichCached should never perform network calls")
+      return (404, Data())
+    }
+    let blocked = renderer.enrichCached(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(blocked.isComplete)
+    #expect(String(blocked.attributedString.characters) == text)
+
+    let allowed = renderer.enrichCached(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: true)
+    #expect(allowed.isComplete)
+    #expect(String(allowed.attributedString.characters) == "hi \u{FFFC}")
+  }
+
+  @Test("enrichCached preserves UTF-8 parity and alias-slice guards")
+  func enrichCachedGuards() async {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    _ = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+
+    StubURLProtocol.handler = { _ in
+      Issue.record("enrichCached should never perform network calls")
+      return (404, Data())
+    }
+    let diverged = renderer.enrichCached(
+      AttributedString("different!"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(diverged.isComplete)
+    #expect(String(diverged.attributedString.characters) == "different!")
+
+    let mismatched = renderer.enrichCached(
+      AttributedString("hi :other:"), text: "hi :other:", facets: [Self.facet()], allowAdult: false)
+    #expect(mismatched.isComplete)
+    #expect(String(mismatched.attributedString.characters) == "hi :other:")
+  }
+
+  @Test("prefetch warms verified items and glyphs for synchronous enrichCached")
+  func prefetchWarmsCache() async {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let name = query.first(where: { $0.name == "name" })?.value ?? ":test1:"
+        let key = name.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+        return (200, Self.getItemJSON(name: name, recordKey: key, adult: false))
+      }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let post1 = (text: "hi :test1:", facets: [Self.facet()])
+    let post2 = (text: "yo :test2:", facets: [Self.facet(name: ":test2:", byteStart: 3, byteEnd: 10)])
+    await renderer.prefetch(posts: [post1, post2], allowAdult: false)
+
+    StubURLProtocol.handler = { _ in
+      Issue.record("enrichCached should resolve prefetched posts without network calls")
+      return (404, Data())
+    }
+    let cached1 = renderer.enrichCached(
+      AttributedString(post1.text), text: post1.text, facets: post1.facets, allowAdult: false)
+    #expect(cached1.isComplete)
+    #expect(String(cached1.attributedString.characters) == "hi \u{FFFC}")
+
+    let cached2 = renderer.enrichCached(
+      AttributedString(post2.text), text: post2.text, facets: post2.facets, allowAdult: false)
+    #expect(cached2.isComplete)
+    #expect(String(cached2.attributedString.characters) == "yo \u{FFFC}")
+  }
+
+  @Test("concurrent enrichCached reads and prefetch/enrich writes are safe")
+  func concurrentReadWriteSafety() async {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let text = "hi :test1:"
+    let facets = [Self.facet()]
+
+    await withTaskGroup(of: Void.self) { group in
+      for _ in 0..<8 {
+        group.addTask {
+          for _ in 0..<25 {
+            let result = renderer.enrichCached(
+              AttributedString(text), text: text, facets: facets, allowAdult: false)
+            let rendered = String(result.attributedString.characters)
+            if result.isComplete {
+              #expect(rendered == "hi \u{FFFC}")
+            } else {
+              #expect(rendered == text)
+            }
+          }
+        }
+      }
+      for _ in 0..<4 {
+        group.addTask {
+          await renderer.prefetch(text: text, facets: facets, allowAdult: false)
+          let enriched = await renderer.enrich(
+            AttributedString(text), text: text, facets: facets, allowAdult: false)
+          #expect(String(enriched.characters) == "hi \u{FFFC}")
+        }
+      }
+    }
+
+    let final = renderer.enrichCached(
+      AttributedString(text), text: text, facets: facets, allowAdult: false)
+    #expect(final.isComplete)
+    #expect(String(final.attributedString.characters) == "hi \u{FFFC}")
+  }
 }
