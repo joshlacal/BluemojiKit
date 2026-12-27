@@ -2,6 +2,7 @@ import Foundation
 import Petrel
 import PetrelBluemoji
 import Testing
+
 @testable import BluemojiKit
 
 @Suite("Facet detection on Petrel-decoded facets")
@@ -10,7 +11,8 @@ struct FacetDecodeTests {
   /// The facet exactly as the AppView returns it (from
   /// at://did:plc:kmzpsik7s5y5fwu7nnkngfx4/app.bsky.feed.post/3mqchxbzgqh2k).
   /// Without registration, Petrel keeps the original object in ATProtocolUnknown.
-  private static let liveFacetJSON = Data("""
+  private static let liveFacetJSON = Data(
+    """
     {
       "features": [
         {
@@ -36,9 +38,12 @@ struct FacetDecodeTests {
   func extractsClaimFromDecodedFacet() throws {
     let facet = try JSONDecoder().decode(AppBskyRichtextFacet.self, from: Self.liveFacetJSON)
     let claims = BluemojiFacet.claims(in: [facet])
-    #expect(claims == [BluemojiClaim(
-      did: "did:plc:kmzpsik7s5y5fwu7nnkngfx4", name: ":test1:",
-      byteStart: 10, byteEnd: 17)])
+    #expect(
+      claims == [
+        BluemojiClaim(
+          did: "did:plc:kmzpsik7s5y5fwu7nnkngfx4", name: ":test1:",
+          byteStart: 10, byteEnd: 17)
+      ])
   }
 
   @Test("extracts a claim from a typed facet feature")
@@ -46,14 +51,18 @@ struct FacetDecodeTests {
     let typed = BlueMojiRichtextFacet(
       did: "did:plc:kmzpsik7s5y5fwu7nnkngfx4", name: ":test1:",
       alt: "test emoji", adultOnly: nil, labels: nil,
-      formats: .blueMojiRichtextFacetFormatsV1(BlueMojiRichtextFacet.Formats_v1(
-        png_128: nil, webp_128: nil, gif_128: nil, apng_128: nil, lottie: nil)))
+      formats: .blueMojiRichtextFacetFormatsV1(
+        BlueMojiRichtextFacet.Formats_v1(
+          png_128: nil, webp_128: nil, gif_128: nil, apng_128: nil, lottie: nil)))
     let facet = AppBskyRichtextFacet(
       index: AppBskyRichtextFacet.ByteSlice(byteStart: 10, byteEnd: 17),
       features: [.unexpected(.record(typed))])
     let claims = BluemojiFacet.claims(in: [facet])
-    #expect(claims == [BluemojiClaim(
-      did: "did:plc:kmzpsik7s5y5fwu7nnkngfx4", name: ":test1:",
-      byteStart: 10, byteEnd: 17)])
+    #expect(
+      claims == [
+        BluemojiClaim(
+          did: "did:plc:kmzpsik7s5y5fwu7nnkngfx4", name: ":test1:",
+          byteStart: 10, byteEnd: 17)
+      ])
   }
 }

@@ -3,20 +3,57 @@ import Foundation
 import ImageIO
 import Petrel
 import PetrelBluemoji
+import Synchronization
 import Testing
 import UniformTypeIdentifiers
+
 @testable import BluemojiKit
 
 private final class CatalogProtocol: URLProtocol {
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func startLoading() {
-    guard let url = request.url, request.httpMethod == "GET", request.value(forHTTPHeaderField: "Authorization") == nil
-    else { client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return }
-    let (code, data) = BluemojiCatalogTests.response(url)
-    let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
+    guard let url = request.url, request.httpMethod == "GET",
+      request.value(forHTTPHeaderField: "Authorization") == nil,
+      request.cachePolicy == .reloadIgnoringLocalCacheData
+    else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    let (code, data, headers) = BluemojiCatalogTests.response(url)
+    let response = HTTPURLResponse(
+      url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+
+private final class RedirectProtocol: URLProtocol {
+  static let followedRedirect = Mutex(false)
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    if url.host == "evil.test" {
+      Self.followedRedirect.withLock { $0 = true }
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: Data())
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    let target = URL(string: "https://evil.test/leaked")!
+    let redirect = HTTPURLResponse(
+      url: url, statusCode: 302, httpVersion: nil,
+      headerFields: ["Location": target.absoluteString])!
+    client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: redirect)
     client?.urlProtocolDidFinishLoading(self)
   }
   override func stopLoading() {}
@@ -37,7 +74,13 @@ struct BluemojiCatalogTests {
     "stickerFormats":{"$type":"blue.moji.collection.item#stickerFormats_v0","png_512":\(blob)}}
     """
 
-  static func response(_ url: URL) -> (Int, Data) {
+  static let tamperedPNG = EnrichTests.sampleImage(type: .png, red: 0.9, green: 0.1, blue: 0.1)
+  static let sampleJPEG = EnrichTests.sampleImage(type: .jpeg)
+  static let jpegCID = EnrichTests.rawSHA256CID(for: sampleJPEG)
+  static let sampleTIFF = EnrichTests.sampleImage(type: .tiff)
+  static let tiffCID = EnrichTests.rawSHA256CID(for: sampleTIFF)
+
+  static func response(_ url: URL) -> (Int, Data, [String: String]?) {
     // The AppView decodes a literal plus as a space before percent-decoding.
     var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
     let encoded = components?.percentEncodedQuery
@@ -51,47 +94,84 @@ struct BluemojiCatalogTests {
         .replacingOccurrences(of: "test1", with: "sensitive")
       let other = fixture.replacingOccurrences(of: did, with: "did:plc:4prkargawaafljpw576fztej")
       if query("repo") == did {
-        return (200, Data("{\"items\":[\(other),\(fixture)]}".utf8))
+        return (200, Data("{\"items\":[\(other),\(fixture)]}".utf8), nil)
       }
       let historical = fixture.replacingOccurrences(of: "formats_v1", with: "formats_v0")
-      return (200, Data("{\"items\":[\(adult),\(historical),\(fixture)],\"cursor\":\"after\"}".utf8))
+      return (
+        200, Data("{\"items\":[\(adult),\(historical),\(fixture)],\"cursor\":\"after\"}".utf8), nil
+      )
     case "blue.moji.collection.listCollection":
-      guard query("repo") == did, query("reverse") == "true", query("cursor") == "n+2=" else { break }
-      return (200, Data("{\"items\":[\(fixture)]}".utf8))
+      guard query("repo") == did, query("reverse") == "true", query("cursor") == "n+2=" else {
+        break
+      }
+      return (200, Data("{\"items\":[\(fixture)]}".utf8), nil)
     case "blue.moji.collection.getItem":
       if query("name") == ":é+b:", query("repo") == did {
         let item = fixture.replacingOccurrences(of: ":test1:", with: ":é+b:")
-        return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8))
+        return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8), nil)
       }
       if query("name") == ":café:", query("repo") == did {
         let international = fixture.replacingOccurrences(of: "/test1", with: "/xn--caf-dma")
           .replacingOccurrences(of: ":test1:", with: ":café:")
         let source = uri.replacingOccurrences(of: "/test1", with: "/xn--caf-dma")
-        return (200, Data("{\"uri\":\"\(source)\",\"item\":\(international)}".utf8))
+        return (200, Data("{\"uri\":\"\(source)\",\"item\":\(international)}".utf8), nil)
       }
-      if url.host == "throttled.test" { return (429, Data()) }
-      if url.host == "removed.test" { return (410, Data()) }
+      if url.host == "throttled.test" { return (429, Data(), nil) }
+      if url.host == "removed.test" { return (410, Data(), nil) }
+      if url.host == "jpeg.test" {
+        let item = fixture.replacingOccurrences(of: asset, with: jpegCID)
+        return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8), nil)
+      }
+      if url.host == "tiff.test" {
+        let item = fixture.replacingOccurrences(of: asset, with: tiffCID)
+        return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8), nil)
+      }
       guard query("repo") == did, ["test1", ":test1:"].contains(query("name") ?? "") else { break }
-      return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(fixture)}".utf8))
+      return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(fixture)}".utf8), nil)
     case "blue.moji.feed.getTrending":
-      return (200, Data("""
-        {"period":"week","items":[{"count":3,"emoji":{"uri":"\(uri)","cid":"\(cid)","name":":test1:",
-        "formats":{"$type":"blue.moji.richtext.facet#formats_v1","png_128":"\(asset)"}}}]}
-        """.utf8))
+      return (
+        200,
+        Data(
+          """
+          {"period":"week","items":[{"count":3,"emoji":{"uri":"\(uri)","cid":"\(cid)","name":":test1:",
+          "formats":{"$type":"blue.moji.richtext.facet#formats_v1","png_128":"\(asset)"}}}]}
+          """.utf8), nil
+      )
     case asset:
-      if url.host == "upload.test" { return (404, Data()) }
-      return (200, url.host == "large.test" ? Data(count: 512_001) : EnrichTests.samplePNG())
+      switch url.host {
+      case "upload.test":
+        return (404, Data(), nil)
+      case "large.test":
+        return (200, Data(count: 512_001), ["Content-Type": "image/png"])
+      case "tampered.test":
+        return (200, tamperedPNG, ["Content-Type": "image/png"])
+      case "html.test":
+        return (200, EnrichTests.samplePNG(), ["Content-Type": "text/html; charset=utf-8"])
+      case "svg.test":
+        return (200, EnrichTests.samplePNG(), ["Content-Type": "image/svg+xml"])
+      case "nomime.test":
+        return (200, EnrichTests.samplePNG(), nil)
+      case "mimeparams.test":
+        return (200, EnrichTests.samplePNG(), ["Content-Type": "Image/PNG; charset=binary"])
+      default:
+        return (200, EnrichTests.samplePNG(), ["Content-Type": "image/png"])
+      }
+    case jpegCID:
+      return (200, sampleJPEG, ["Content-Type": "image/png"])
+    case tiffCID:
+      return (200, sampleTIFF, ["Content-Type": "image/png"])
     default:
       break
     }
-    return (404, Data())
+    return (404, Data(), nil)
   }
 
   func catalog(host: String = "example.test") -> BluemojiCatalog {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [CatalogProtocol.self]
-    return BluemojiCatalog(configuration: .init(host: URL(string: "https://\(host)")!),
-                           session: URLSession(configuration: config))
+    return BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://\(host)")!),
+      session: URLSession(configuration: config))
   }
 
   @Test func discovery() async throws {
@@ -119,14 +199,38 @@ struct BluemojiCatalogTests {
 
   @Test func historicalKeyAndStrongReference() throws {
     let legacy = Self.fixture.replacingOccurrences(of: "/test1", with: "/nagi_legacy")
-    let view = try JSONDecoder().decode(BlueMojiCollectionItem.ItemView.self, from: Data(legacy.utf8))
+    let view = try JSONDecoder().decode(
+      BlueMojiCollectionItem.ItemView.self, from: Data(legacy.utf8))
     let item = try #require(BluemojiItem(view, host: BluemojiConfiguration.default.host))
     let facet = item.facet(byteStart: 0, byteCount: 9)
-    let decoded = try JSONDecoder().decode(AppBskyRichtextFacet.self, from: JSONEncoder().encode(facet))
+    let decoded = try JSONDecoder().decode(
+      AppBskyRichtextFacet.self, from: JSONEncoder().encode(facet))
     let claim = try #require(BluemojiFacet.claims(in: [decoded]).first)
     #expect(claim.record?.uri.recordKey == "nagi_legacy")
     #expect(claim.byteEnd == 9)
-    #expect(BluemojiRenderer.decodeItem(EnrichTests.getItemJSON(adult: false), record: claim.record) == nil)
+    #expect(
+      BluemojiRenderer.decodeItem(EnrichTests.getItemJSON(adult: false), record: claim.record)
+        == nil)
+  }
+
+  @Test func disambiguatedFacetRendersWithRenderer() async throws {
+    let client = catalog()
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [CatalogProtocol.self]
+    let renderer = BluemojiRenderer(session: URLSession(configuration: config))
+
+    for token in [":test1-2:", ":test1_2:", ":alice:test1:"] {
+      let text = "hi \(token)"
+      let wire = try JSONEncoder().encode(item.facet(byteStart: 3, byteCount: token.utf8.count))
+      let facet = try JSONDecoder().decode(AppBskyRichtextFacet.self, from: wire)
+      let claim = try #require(BluemojiFacet.claims(in: [facet]).first)
+      #expect(claim.name == ":test1:")
+      #expect(claim.byteStart == 3 && claim.byteEnd == 3 + token.utf8.count)
+      let rendered = await renderer.enrich(
+        AttributedString(text), text: text, facets: [facet], allowAdult: false)
+      #expect(String(rendered.characters) == "hi \u{FFFC}")
+    }
   }
 
   @Test func plusInAliasSurvivesAppViewDecoding() async throws {
@@ -152,7 +256,8 @@ struct BluemojiCatalogTests {
     config.protocolClasses = [CatalogProtocol.self]
     let renderer = BluemojiRenderer(session: URLSession(configuration: config))
     let text = "😸 :café:"
-    let rendered = await renderer.enrich(AttributedString(text), text: text, facets: [facet], allowAdult: false)
+    let rendered = await renderer.enrich(
+      AttributedString(text), text: text, facets: [facet], allowAdult: false)
     #expect(String(rendered.characters) != text)
     let forged = String(decoding: try JSONEncoder().encode(embed), as: UTF8.self)
       .replacingOccurrences(of: "xn--caf-dma", with: "xn--other")
@@ -167,7 +272,8 @@ struct BluemojiCatalogTests {
     let sticker = String(decoding: try JSONEncoder().encode(embed), as: UTF8.self)
     let facet = String(decoding: try JSONEncoder().encode(item.facet(byteStart: 0)), as: UTF8.self)
     for field in [#""labels":[{"val":"warn"}]"#, #""adultOnly":true"#] {
-      let labeled = sticker.replacingOccurrences(of: #""sticker":{"#, with: #""sticker":{\#(field),"#)
+      let labeled = sticker.replacingOccurrences(
+        of: #""sticker":{"#, with: #""sticker":{\#(field),"#)
       let blocked = try JSONDecoder().decode(ATProtocolUnknown.self, from: Data(labeled.utf8))
       await #expect(throws: BluemojiError.self) { try await client.sticker(from: blocked) }
       let updated = facet.replacingOccurrences(of: #""adultOnly":false"#, with: field)
@@ -184,8 +290,10 @@ struct BluemojiCatalogTests {
     #expect(wire.contains("blue.moji.embed.sticker#formats_v0"))
     let resolved = try await client.sticker(from: embed)
     #expect(resolved == item)
-    let view = BlueMojiEmbedSticker.View(sticker: .init(
-      fullsize: URI(uriString: "https://untrusted.example/fake"), name: item.name, record: item.reference))
+    let view = BlueMojiEmbedSticker.View(
+      sticker: .init(
+        fullsize: URI(uriString: "https://untrusted.example/fake"), name: item.name,
+        record: item.reference))
     let checked = try await client.sticker(from: .record(view))
     #expect(checked.stickerURL?.host == "example.test")
     let wrong = wire.replacingOccurrences(of: Self.cid, with: Self.asset)
@@ -195,38 +303,81 @@ struct BluemojiCatalogTests {
     #expect(!data.isEmpty)
     let oversize = catalog(host: "large.test")
     let large = try await oversize.item(did: Self.did, name: ":test1:")
-    await #expect(throws: BluemojiError.self) { try await oversize.imageData(for: large, sticker: true) }
+    await #expect(throws: BluemojiError.self) {
+      try await oversize.imageData(for: large, sticker: true)
+    }
   }
 
-  @Test(arguments: [true, false]) func upload(sticker: Bool) async throws {
+  private static func makePNG(
+    width: Int, height: Int, colorSpace: CGColorSpace, opaque: Bool
+  ) throws -> Data {
+    let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let context = try #require(
+      CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: colorSpace, bitmapInfo: format))
+    if opaque {
+      context.setFillColor(CGColor(colorSpace: colorSpace, components: [0.95, 0.2, 0.1, 1.0])!)
+      context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    } else {
+      context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+      context.setFillColor(CGColor(colorSpace: colorSpace, components: [0.1, 0.4, 0.95, 1.0])!)
+      context.fillEllipse(
+        in: CGRect(x: 2, y: 2, width: max(1, width - 4), height: max(1, height - 4)))
+    }
+    let out = NSMutableData()
+    let dest = try #require(
+      CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(dest, try #require(context.makeImage()), nil)
+    try #require(CGImageDestinationFinalize(dest))
+    return out as Data
+  }
+
+  @Test(arguments: [true, false], [false, true])
+  func upload(sticker: Bool, adultOnly: Bool) async throws {
+    let largeSource = try Self.makePNG(
+      width: 640, height: 640, colorSpace: try #require(CGColorSpace(name: CGColorSpace.sRGB)),
+      opaque: false)
     var sizes: [Int] = []
     var sent = [Data]()
     let client = catalog(host: "upload.test")
     let item = try await client.publish(
-      did: Self.did, name: " :TEST1: ", alt: " Blue dot ", imageData: EnrichTests.samplePNG(), sticker: sticker,
+      did: Self.did, name: " :TEST1: ", alt: " Blue dot ", imageData: largeSource,
+      sticker: sticker, adultOnly: adultOnly,
       uploadBlob: { data in
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
         sizes.append(image.width)
         sent.append(data)
-        let cid = image.width == 128 ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        let cid =
+          image.width == 128
+          ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
-      }, createRecord: { input in
+      },
+      createRecord: { input in
         #expect(input.collection.description == "blue.moji.collection.item")
         #expect(input.rkey?.description == "test1")
         #expect(input.repo.description == Self.did)
         let record = try input.record.decode(as: BlueMojiCollectionItem.self)
         #expect(record.name == ":test1:")
         #expect(record.alt == "Blue dot")
+        #expect(record.adultOnly == adultOnly)
         #expect((record.stickerFormats != nil) == sticker)
         let wire = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
         #expect(wire.contains("blue.moji.collection.item#formats_v1"))
         #expect(!wire.contains("original"))
-        return try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+        return try .init(
+          uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
     #expect(sizes == (sticker ? [128, 512] : [128]))
     #expect((item.stickerEmbed != nil) == sticker)
+    #expect(item.adultOnly == adultOnly)
     #expect(item.uri == Self.uri)
+    let facet = item.facet(byteStart: 0)
+    let facetWire = String(decoding: try JSONEncoder().encode(facet), as: UTF8.self)
+    #expect(facetWire.contains("\"adultOnly\":\(adultOnly)"))
+    #expect(BluemojiFacet.claims(in: [facet], allowAdult: false).isEmpty == adultOnly)
+    #expect(BluemojiFacet.claims(in: [facet], allowAdult: true).count == 1)
     let inline = try await client.imageData(for: item)
     #expect(inline == sent.first)
     if sticker {
@@ -235,25 +386,263 @@ struct BluemojiCatalogTests {
     }
   }
 
-  @Test func detailedPhoto() async throws {
-    // An incompressible photo with a transparent left edge. At 512×448 even
-    // its RGB samples alone exceed the sticker budget.
+  @Test func preservesSmallArtwork() async throws {
+    let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let smallIcon = try Self.makePNG(width: 48, height: 32, colorSpace: srgb, opaque: false)
+    var sent = [Data]()
+    let client = catalog(host: "small.test")
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Small icon", imageData: smallIcon, sticker: true,
+      uploadBlob: { data in
+        sent.append(data)
+        let cid =
+          sent.count == 1
+          ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    try #require(sent.count == 2)
+    for data in sent {
+      let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+      let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      #expect(image.width == 48)
+      #expect(image.height == 32)
+    }
+
+    // A 128×128 source stays 128×128 for stickers instead of upscaling to 512×512.
+    var stickerSizes = [Int]()
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Blue dot", imageData: EnrichTests.samplePNG(),
+      sticker: true,
+      uploadBlob: { data in
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        stickerSizes.append(image.width)
+        let cid =
+          stickerSizes.count == 1
+          ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    #expect(stickerSizes == [128, 128])
+  }
+
+  @Test func stripsUnusedAlphaFromOpaqueImages() async throws {
+    let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let opaqueRGBA = try Self.makePNG(width: 64, height: 64, colorSpace: srgb, opaque: true)
+    var sentOpaque: Data?
+    let client = catalog(host: "opaque.test")
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Opaque square", imageData: opaqueRGBA, sticker: false,
+      uploadBlob: { data in
+        sentOpaque = data
+        return Blob(
+          ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    let opaqueData = try #require(sentOpaque)
+    let opaqueSource = try #require(CGImageSourceCreateWithData(opaqueData as CFData, nil))
+    let opaqueProps = CGImageSourceCopyPropertiesAtIndex(opaqueSource, 0, nil) as? [CFString: Any]
+    let opaqueImage = try #require(CGImageSourceCreateImageAtIndex(opaqueSource, 0, nil))
+    #expect((opaqueProps?[kCGImagePropertyHasAlpha] as? Bool) != true)
+    #expect([CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(opaqueImage.alphaInfo))
+
+    var sentTransparent: Data?
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Transparent circle", imageData: EnrichTests.samplePNG(),
+      sticker: false,
+      uploadBlob: { data in
+        sentTransparent = data
+        return Blob(
+          ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    let transparentData = try #require(sentTransparent)
+    let transparentSource = try #require(
+      CGImageSourceCreateWithData(transparentData as CFData, nil))
+    let transparentProps =
+      CGImageSourceCopyPropertiesAtIndex(transparentSource, 0, nil) as? [CFString: Any]
+    #expect((transparentProps?[kCGImagePropertyHasAlpha] as? Bool) == true)
+  }
+
+  @Test func preservesDisplayP3ColorSpace() async throws {
+    let displayP3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+    let p3Data = try Self.makePNG(width: 64, height: 64, colorSpace: displayP3, opaque: true)
+    var sentP3: Data?
+    let client = catalog(host: "p3.test")
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Wide gamut", imageData: p3Data, sticker: false,
+      uploadBlob: { data in
+        sentP3 = data
+        return Blob(
+          ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    let encodedP3 = try #require(sentP3)
+    let p3Source = try #require(CGImageSourceCreateWithData(encodedP3 as CFData, nil))
+    let p3Image = try #require(CGImageSourceCreateImageAtIndex(p3Source, 0, nil))
+    #expect(p3Image.colorSpace?.model == .rgb)
+    #expect(p3Image.colorSpace?.isWideGamutRGB == true)
+
+    let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let srgbData = try Self.makePNG(width: 64, height: 64, colorSpace: srgb, opaque: true)
+    var sentSRGB: Data?
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Standard gamut", imageData: srgbData, sticker: false,
+      uploadBlob: { data in
+        sentSRGB = data
+        return Blob(
+          ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    let encodedSRGB = try #require(sentSRGB)
+    let srgbSource = try #require(CGImageSourceCreateWithData(encodedSRGB as CFData, nil))
+    let srgbImage = try #require(CGImageSourceCreateImageAtIndex(srgbSource, 0, nil))
+    #expect(srgbImage.colorSpace?.isWideGamutRGB != true)
+  }
+
+  @Test func adaptiveStepDownRespectsFloorAndThrowsTooLarge() throws {
     let space = CGColorSpaceCreateDeviceRGB()
     let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-    let canvas = try #require(CGContext(data: nil, width: 512, height: 448, bitsPerComponent: 8,
-      bytesPerRow: 512 * 4, space: space, bitmapInfo: format))
-    canvas.clear(CGRect(x: 0, y: 0, width: 512, height: 448))
+    let canvas = try #require(
+      CGContext(
+        data: nil, width: 128, height: 128, bitsPerComponent: 8,
+        bytesPerRow: 128 * 4, space: space, bitmapInfo: format))
     let pixels = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
-    var seed: UInt32 = 42
-    for pixel in 0..<(512 * 448) where pixel % 512 >= 32 {
-      seed = 1664525 &* seed &+ 1013904223
+    var seed: UInt32 = 99
+    for pixel in 0..<(128 * 128) {
+      seed = 1_664_525 &* seed &+ 1_013_904_223
       for channel in 0..<3 {
         pixels[4 * pixel + channel] = UInt8(truncatingIfNeeded: seed >> (8 * (channel + 1)))
       }
       pixels[4 * pixel + 3] = 255
     }
     let raw = NSMutableData()
-    let encoder = try #require(CGImageDestinationCreateWithData(raw, UTType.png.identifier as CFString, 1, nil))
+    let encoder = try #require(
+      CGImageDestinationCreateWithData(raw, UTType.png.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(encoder, try #require(canvas.makeImage()), nil)
+    try #require(CGImageDestinationFinalize(encoder))
+    let source = try #require(CGImageSourceCreateWithData(raw as CFData, nil))
+
+    // A tight 16 KB budget forces the 128×128 noisy image to step down while staying >= 32 px.
+    let adapted = try BluemojiCatalog.png(source, edge: 128, minimumEdge: 32, limit: 16_000)
+    #expect(adapted.count <= 16_000)
+    let adaptedSource = try #require(CGImageSourceCreateWithData(adapted as CFData, nil))
+    let adaptedImage = try #require(CGImageSourceCreateImageAtIndex(adaptedSource, 0, nil))
+    #expect((32..<128).contains(adaptedImage.width))
+
+    // An impossibly small budget still throws BluemojiError.tooLarge after hitting the floor.
+    #expect(throws: BluemojiError.tooLarge) {
+      _ = try BluemojiCatalog.png(source, edge: 128, minimumEdge: 32, limit: 512)
+    }
+  }
+
+  @Test func uploadErrorMappingAndDescriptions() throws {
+    #expect(BluemojiCatalog.uploadError(statusCode: 401) == .unauthorized)
+    #expect(BluemojiCatalog.uploadError(statusCode: 403) == .unauthorized)
+    #expect(BluemojiCatalog.uploadError(statusCode: 409) == .duplicateName)
+    #expect(BluemojiCatalog.uploadError(statusCode: 429) == .rateLimited)
+    #expect(
+      BluemojiCatalog.uploadError(
+        statusCode: 400, reason: "InvalidRequest: Record already exists", isCreateRecord: true)
+        == .duplicateName)
+    #expect(
+      BluemojiCatalog.uploadError(
+        statusCode: 400, reason: "DuplicateRecord", isCreateRecord: true)
+        == .duplicateName)
+    #expect(
+      BluemojiCatalog.uploadError(
+        statusCode: 400, reason: "InvalidRequest: Record already exists", isCreateRecord: false)
+        == .serverError(statusCode: 400, reason: "InvalidRequest: Record already exists"))
+    #expect(
+      BluemojiCatalog.uploadError(
+        statusCode: 400, reason: "InvalidSwap", isCreateRecord: true)
+        == .serverError(statusCode: 400, reason: "InvalidSwap"))
+    #expect(
+      BluemojiCatalog.uploadError(statusCode: 503, reason: "  Upstream down  ")
+        == .serverError(statusCode: 503, reason: "Upstream down"))
+    #expect(
+      BluemojiCatalog.uploadError(statusCode: 500, reason: "   ")
+        == .serverError(statusCode: 500, reason: nil))
+
+    let duplicateXRPC = ATProtoXRPCError(
+      error: "InvalidRequest", message: "Record already exists", statusCode: 400)
+    #expect(
+      BluemojiCatalog.uploadError(from: duplicateXRPC, isCreateRecord: true) as? BluemojiError
+        == .duplicateName)
+    let emptyServerXRPC = ATProtoXRPCError(error: "HTTP 502", message: nil, statusCode: 502)
+    #expect(
+      BluemojiCatalog.uploadError(from: emptyServerXRPC, isCreateRecord: false) as? BluemojiError
+        == .serverError(statusCode: 502, reason: nil))
+    let swapError = ATProtoError<ComAtprotoRepoCreateRecord.Error>(
+      error: .invalidSwap, message: "commit mismatch", statusCode: 400)
+    #expect(
+      BluemojiCatalog.uploadError(from: swapError, isCreateRecord: true) as? BluemojiError
+        == .serverError(statusCode: 400, reason: "InvalidSwap: commit mismatch"))
+    let decodeError = XRPCResponseDecodingError(
+      endpoint: "com.atproto.repo.uploadBlob", statusCode: 200,
+      underlying: URLError(.cannotDecodeRawData))
+    #expect(
+      BluemojiCatalog.uploadError(from: decodeError, isCreateRecord: false) as? BluemojiError
+        == .uploadFailed)
+    #expect(
+      BluemojiCatalog.uploadError(from: NetworkError.expiredToken, isCreateRecord: false)
+        as? BluemojiError
+        == .unauthorized)
+    #expect(
+      BluemojiCatalog.uploadError(
+        from: NetworkError.responseError(statusCode: 429), isCreateRecord: true)
+        as? BluemojiError == .rateLimited)
+    #expect(
+      BluemojiCatalog.uploadError(from: CancellationError(), isCreateRecord: false)
+        is CancellationError)
+
+    #expect(BluemojiError.unauthorized.errorDescription?.isEmpty == false)
+    #expect(BluemojiError.duplicateName.errorDescription?.isEmpty == false)
+    #expect(BluemojiError.rateLimited.errorDescription?.isEmpty == false)
+    let detailed = try #require(
+      BluemojiError.serverError(statusCode: 503, reason: "Maintenance").errorDescription)
+    #expect(detailed.contains("503"))
+    #expect(detailed.contains("Maintenance"))
+    let bare = try #require(
+      BluemojiError.serverError(statusCode: 500, reason: nil).errorDescription)
+    #expect(bare.contains("500"))
+    #expect(!bare.contains(":"))
+  }
+  @Test func detailedPhoto() async throws {
+    // An incompressible photo with a transparent left edge. At 512×448 even
+    // its RGB samples alone exceed the sticker budget.
+    let space = CGColorSpaceCreateDeviceRGB()
+    let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let canvas = try #require(
+      CGContext(
+        data: nil, width: 512, height: 448, bitsPerComponent: 8,
+        bytesPerRow: 512 * 4, space: space, bitmapInfo: format))
+    canvas.clear(CGRect(x: 0, y: 0, width: 512, height: 448))
+    let pixels = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
+    var seed: UInt32 = 42
+    for pixel in 0..<(512 * 448) where pixel % 512 >= 32 {
+      seed = 1_664_525 &* seed &+ 1_013_904_223
+      for channel in 0..<3 {
+        pixels[4 * pixel + channel] = UInt8(truncatingIfNeeded: seed >> (8 * (channel + 1)))
+      }
+      pixels[4 * pixel + 3] = 255
+    }
+    let raw = NSMutableData()
+    let encoder = try #require(
+      CGImageDestinationCreateWithData(raw, UTType.png.identifier as CFString, 1, nil))
     CGImageDestinationAddImage(encoder, try #require(canvas.makeImage()), nil)
     try #require(CGImageDestinationFinalize(encoder))
     #expect(raw.length > 512_000)
@@ -264,9 +653,12 @@ struct BluemojiCatalogTests {
       did: Self.did, name: "test1", alt: "Photo", imageData: raw as Data, sticker: true,
       uploadBlob: { data in
         sent.append(data)
-        let cid = sent.count == 1 ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        let cid =
+          sent.count == 1
+          ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
-      }, createRecord: { _ in
+      },
+      createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
     try #require(sent.count == 2)
@@ -293,7 +685,10 @@ struct BluemojiCatalogTests {
   @Test func sharedReadsDeduplicateAndRetryFailures() async throws {
     actor Count {
       private(set) var value = 0
-      func increment() -> Int { value += 1; return value }
+      func increment() -> Int {
+        value += 1
+        return value
+      }
     }
     let count = Count()
     let cache = BluemojiReadCache<String, Int>(limit: 1, lifetime: .seconds(30))
@@ -322,30 +717,366 @@ struct BluemojiCatalogTests {
   }
 
   @Test func unsupportedModerationFieldsPreventDisplay() throws {
-    for label in [#""labels":[{"val":"porn"}]"#, #""labels":{"values":[{"val":"porn"}]}"#, #""adultOnly":"false""#] {
+    for label in [
+      #""labels":[{"val":"porn"}]"#, #""labels":{"values":[{"val":"porn"}]}"#,
+      #""adultOnly":"false""#,
+    ] {
       let source = Self.fixture.replacingOccurrences(of: #""adultOnly":false"#, with: label)
-      let view = try JSONDecoder().decode(BlueMojiCollectionItem.ItemView.self, from: Data(source.utf8))
+      let view = try JSONDecoder().decode(
+        BlueMojiCollectionItem.ItemView.self, from: Data(source.utf8))
       #expect(BluemojiItem(view, host: BluemojiConfiguration.default.host) == nil)
       let wire = Data("{\"uri\":\"\(Self.uri)\",\"item\":\(source)}".utf8)
       #expect(BluemojiRenderer.decodeItem(wire) == nil)
     }
   }
 
-  @Test func validationBeforeNetwork() async {
-    await #expect(throws: BluemojiError.self) {
+  private static func pngHeader(width: UInt32, height: UInt32) -> Data {
+    var data = EnrichTests.samplePNG()
+    for (offset, value) in [(16, width), (20, height)] {
+      var big = value.bigEndian
+      withUnsafeBytes(of: &big) { data.replaceSubrange(offset..<(offset + 4), with: $0) }
+    }
+    var crc: UInt32 = 0xFFFF_FFFF
+    for byte in data[12..<29] {
+      crc ^= UInt32(byte)
+      for _ in 0..<8 {
+        crc = (crc & 1) == 0 ? (crc >> 1) : ((crc >> 1) ^ 0xEDB8_8320)
+      }
+    }
+    var checksum = (~crc).bigEndian
+    withUnsafeBytes(of: &checksum) { data.replaceSubrange(29..<33, with: $0) }
+    return data
+  }
+
+  private static func makeSampleTIFF() throws -> Data {
+    let ctx = try #require(
+      CGContext(
+        data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.3, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+    let out = NSMutableData()
+    let dest = try #require(
+      CGImageDestinationCreateWithData(out, UTType.tiff.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(dest, try #require(ctx.makeImage()), nil)
+    try #require(CGImageDestinationFinalize(dest))
+    return out as Data
+  }
+
+  @Test func validationBeforeNetwork() async throws {
+    let noUpload: @Sendable (Data) async throws -> Blob = { _ in
+      Issue.record("Unexpected upload")
+      throw BluemojiError.uploadFailed
+    }
+    let noCreate:
+      @Sendable (ComAtprotoRepoCreateRecord.Input) async throws -> ComAtprotoRepoCreateRecord.Output =
+        { _ in
+          Issue.record("Unexpected create")
+          throw BluemojiError.uploadFailed
+        }
+    await #expect(throws: BluemojiError.missingAlt) {
       try await catalog().publish(
-        did: Self.did, name: "test1", alt: "  \n ", imageData: EnrichTests.samplePNG(), sticker: false,
-        uploadBlob: { _ in Issue.record("Unexpected upload"); throw BluemojiError.uploadFailed },
-        createRecord: { _ in Issue.record("Unexpected create"); throw BluemojiError.uploadFailed })
+        did: Self.did, name: "test1", alt: "  \n ", imageData: EnrichTests.samplePNG(),
+        sticker: false,
+        uploadBlob: noUpload, createRecord: noCreate)
+    }
+    for alt in [String(repeating: "a", count: 1001), String(repeating: "😀", count: 751)] {
+      await #expect(throws: BluemojiError.altTooLong) {
+        try await catalog().publish(
+          did: Self.did, name: "test1", alt: alt, imageData: EnrichTests.samplePNG(),
+          sticker: false,
+          uploadBlob: noUpload, createRecord: noCreate)
+      }
     }
     for name in ["", "a:b", "ab--cd", ".bad", "bad-", String(repeating: "a", count: 65)] {
       #expect(throws: BluemojiError.self) { try BluemojiCatalog.alias(name) }
     }
-    await #expect(throws: BluemojiError.self) {
+    await #expect(throws: BluemojiError.invalidImage) {
       try await catalog().publish(
         did: Self.did, name: "test1", alt: "image", imageData: Data(), sticker: false,
-        uploadBlob: { _ in Issue.record("Unexpected upload"); throw BluemojiError.uploadFailed },
-        createRecord: { _ in Issue.record("Unexpected create"); throw BluemojiError.uploadFailed })
+        uploadBlob: noUpload, createRecord: noCreate)
+    }
+    for imageData in [
+      Self.pngHeader(width: 8193, height: 1), Self.pngHeader(width: 8000, height: 8000),
+    ] {
+      await #expect(throws: BluemojiError.tooLarge) {
+        try await catalog().publish(
+          did: Self.did, name: "test1", alt: "image", imageData: imageData, sticker: true,
+          uploadBlob: noUpload, createRecord: noCreate)
+      }
+    }
+    let tiff = try Self.makeSampleTIFF()
+    await #expect(throws: BluemojiError.invalidImage) {
+      try await catalog().publish(
+        did: Self.did, name: "test1", alt: "image", imageData: tiff, sticker: false,
+        uploadBlob: noUpload, createRecord: noCreate)
+    }
+  }
+  @Test func defaultSessionIsIsolated() async {
+    let defaultCatalog = BluemojiCatalog()
+    let defaultRenderer = BluemojiRenderer()
+    let rendererSession = await defaultRenderer.session
+    #expect(defaultCatalog.session === BluemojiTransport.defaultSession)
+    #expect(rendererSession === BluemojiTransport.defaultSession)
+    #expect(defaultCatalog.session !== URLSession.shared)
+
+    let config = defaultCatalog.session.configuration
+    #expect(config.httpCookieAcceptPolicy == .never)
+    #expect(config.httpShouldSetCookies == false)
+    #expect(config.httpCookieStorage == nil)
+    #expect(config.urlCache == nil)
+    #expect(config.requestCachePolicy == .reloadIgnoringLocalCacheData)
+    #expect(config.timeoutIntervalForRequest > 0)
+    #expect(config.timeoutIntervalForResource >= config.timeoutIntervalForRequest)
+    #expect(defaultCatalog.session.delegate is BluemojiTransport.NoRedirectDelegate)
+  }
+
+  @Test func defaultTransportRefusesRedirects() async {
+    RedirectProtocol.followedRedirect.withLock { $0 = false }
+    let session = BluemojiTransport.makeSession(protocolClasses: [RedirectProtocol.self])
+    defer { session.invalidateAndCancel() }
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://example.test")!),
+      session: session)
+    await #expect(throws: URLError.self) {
+      try await client.item(did: Self.did, name: ":test1:")
+    }
+    let renderer = BluemojiRenderer(
+      configuration: .init(host: URL(string: "https://example.test")!),
+      session: session)
+    let verified = await renderer.verify(did: Self.did, name: ":test1:")
+    #expect(verified == nil)
+    #expect(RedirectProtocol.followedRedirect.withLock { $0 } == false)
+  }
+
+  @Test func rejectsNonHTTPSAndHostlessHosts() async throws {
+    let validClient = catalog()
+    let validItem = try await validClient.item(did: Self.did, name: ":test1:")
+    let badHosts = [
+      URL(string: "http://moji.blue")!,
+      URL(string: "file:///etc/passwd")!,
+      URL(string: "https:///no-host")!,
+    ]
+    for badHost in badHosts {
+      let config = BluemojiConfiguration(host: badHost)
+      #expect(throws: BluemojiError.unavailable) {
+        try config.requestURL(
+          "blue.moji.collection.getItem", ["repo": Self.did, "name": ":test1:"])
+      }
+      let badCatalog = BluemojiCatalog(configuration: config, session: validClient.session)
+      await #expect(throws: BluemojiError.unavailable) {
+        try await badCatalog.item(did: Self.did, name: ":test1:")
+      }
+      await #expect(throws: BluemojiError.unavailable) {
+        try await badCatalog.imageData(for: validItem)
+      }
+      await #expect(throws: BluemojiError.unavailable) {
+        try await badCatalog.rasterData(
+          badHost.appending(path: "img"), expectedCID: Self.asset, sticker: false)
+      }
+    }
+  }
+
+  @Test func readCacheCancelsUnderlyingTaskOnlyWhenAllWaitersCancel() async throws {
+    actor Gate {
+      private(set) var started = false
+      private(set) var cancelled = false
+      private var startWaiters: [CheckedContinuation<Void, Never>] = []
+      private var releaseWaiters: [CheckedContinuation<Void, Error>] = []
+      private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+
+      func markStarted() {
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for waiter in waiters {
+          waiter.resume()
+        }
+      }
+
+      func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+      }
+
+      private func waitForReleaseBody() async throws {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+          } else {
+            releaseWaiters.append(continuation)
+          }
+        }
+      }
+
+      func waitForRelease() async throws {
+        try await withTaskCancellationHandler {
+          try await self.waitForReleaseBody()
+        } onCancel: {
+          Task { await self.markCancelled() }
+        }
+      }
+
+      func release() {
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters {
+          waiter.resume()
+        }
+      }
+
+      func markCancelled() {
+        cancelled = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters {
+          waiter.resume(throwing: CancellationError())
+        }
+        let cWaiters = cancelWaiters
+        cancelWaiters.removeAll()
+        for waiter in cWaiters {
+          waiter.resume()
+        }
+      }
+
+      func waitUntilCancelled() async {
+        if cancelled { return }
+        await withCheckedContinuation { cancelWaiters.append($0) }
+      }
+    }
+
+    let cache = BluemojiReadCache<String, Int>(limit: 4, lifetime: .seconds(30))
+
+    // Cancelling one of two waiters leaves the shared fetch running for the remaining waiter.
+    let sharedGate = Gate()
+    let first = Task {
+      try await cache.value(for: "shared") {
+        await sharedGate.markStarted()
+        try await sharedGate.waitForRelease()
+        return 42
+      }
+    }
+    await sharedGate.waitUntilStarted()
+    let second = Task {
+      try await cache.value(for: "shared") {
+        Issue.record("Unexpected duplicate load for shared key")
+        return 99
+      }
+    }
+    try await Task.sleep(for: .milliseconds(20))
+    first.cancel()
+    await #expect(throws: CancellationError.self) { try await first.value }
+    #expect(await sharedGate.cancelled == false)
+    await sharedGate.release()
+    #expect(try await second.value == 42)
+
+    // Cancelling the sole waiter cancels the underlying load task.
+    let soloGate = Gate()
+    let solo = Task {
+      try await cache.value(for: "solo") {
+        await soloGate.markStarted()
+        try await soloGate.waitForRelease()
+        return 7
+      }
+    }
+    await soloGate.waitUntilStarted()
+    solo.cancel()
+    await #expect(throws: CancellationError.self) { try await solo.value }
+    await soloGate.waitUntilCancelled()
+    #expect(await soloGate.cancelled == true)
+  }
+
+  @Test func cidv1MultihashValidation() {
+    let png = EnrichTests.samplePNG()
+    #expect(BluemojiMediaValidation.matchesCID(png, expectedCID: Self.asset))
+    #expect(!BluemojiMediaValidation.matchesCID(Self.tamperedPNG, expectedCID: Self.asset))
+    // Reject non-raw (dag-cbor) CIDs, uppercase, padding, non-'b' prefix, and non-canonical lengths.
+    let invalidCIDs = [
+      Self.cid,
+      Self.asset.uppercased(),
+      "B" + Self.asset.dropFirst(),
+      Self.asset + "==",
+      Self.asset + "a",
+      String(Self.asset.dropLast()),
+      "",
+    ]
+    for invalid in invalidCIDs {
+      #expect(BluemojiMediaValidation.sha256Digest(fromCID: invalid) == nil)
+      #expect(!BluemojiMediaValidation.matchesCID(png, expectedCID: invalid))
+    }
+  }
+
+  @Test func pathSegmentAndAssetURLValidation() {
+    let host = URL(string: "https://example.test")!
+    #expect(BluemojiMediaValidation.isValidPathSegment(Self.did))
+    #expect(BluemojiMediaValidation.isValidPathSegment("did:web:example.com"))
+    #expect(BluemojiMediaValidation.isValidPathSegment(Self.asset))
+    #expect(BluemojiMediaValidation.assetURL(host: host, did: Self.did, cid: Self.asset) != nil)
+
+    for bad in ["", ".", "..", "a/b", "a\\b", "a%2Fb", "a%2fb", "%2e%2e", "a b", "a?x=1", "a#frag"]
+    {
+      #expect(!BluemojiMediaValidation.isValidPathSegment(bad))
+      #expect(BluemojiMediaValidation.assetURL(host: host, did: bad, cid: Self.asset) == nil)
+      #expect(BluemojiMediaValidation.assetURL(host: host, did: Self.did, cid: bad) == nil)
+    }
+
+    let validURL = URL(string: "https://example.test/img/\(Self.did)/\(Self.asset)")!
+    #expect(
+      BluemojiMediaValidation.isValidAssetURL(
+        validURL, host: host, did: Self.did, expectedCID: Self.asset))
+
+    let invalidURLs = [
+      URL(string: "https://example.test/other/\(Self.did)/\(Self.asset)")!,
+      URL(string: "https://example.test/prefix/img/\(Self.did)/\(Self.asset)")!,
+      URL(string: "https://example.test/img/\(Self.did)/\(Self.asset)/extra")!,
+      URL(string: "https://example.test/img/\(Self.did)/\(Self.asset)/")!,
+      URL(string: "https://example.test/img/\(Self.did)/\(Self.asset)?foo=1")!,
+      URL(string: "https://other.test/img/\(Self.did)/\(Self.asset)")!,
+    ]
+    for url in invalidURLs {
+      #expect(
+        !BluemojiMediaValidation.isValidAssetURL(
+          url, host: host, did: Self.did, expectedCID: Self.asset))
+    }
+  }
+
+  @Test func imageDataRejectsTamperedCIDAndDisallowedMedia() async throws {
+    for host in ["tampered.test", "html.test", "svg.test", "nomime.test", "jpeg.test", "tiff.test"]
+    {
+      let client = catalog(host: host)
+      let item = try await client.item(did: Self.did, name: ":test1:")
+      await #expect(throws: BluemojiError.invalidImage) {
+        try await client.imageData(for: item, sticker: false)
+      }
+      await #expect(throws: BluemojiError.invalidImage) {
+        try await client.imageData(for: item, sticker: true)
+      }
+    }
+
+    let parameterized = catalog(host: "mimeparams.test")
+    let validItem = try await parameterized.item(did: Self.did, name: ":test1:")
+    let data = try await parameterized.imageData(for: validItem, sticker: false)
+    #expect(data == EnrichTests.samplePNG())
+  }
+
+  @Test func imageDataRejectsInvalidURLPaths() async throws {
+    let client = catalog()
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .withoutEscapingSlashes
+    let encoded = String(decoding: try encoder.encode(item), as: UTF8.self)
+    for badHost in ["https://example.test/prefix", "https://example.test/other/path"] {
+      let mutated = encoded.replacingOccurrences(of: "https://example.test", with: badHost)
+      #expect(mutated != encoded)
+      let tamperedItem = try JSONDecoder().decode(BluemojiItem.self, from: Data(mutated.utf8))
+      await #expect(throws: BluemojiError.unavailable) {
+        try await client.imageData(for: tamperedItem, sticker: false)
+      }
+      await #expect(throws: BluemojiError.unavailable) {
+        try await client.imageData(for: tamperedItem, sticker: true)
+      }
     }
   }
 }
