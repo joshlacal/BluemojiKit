@@ -3,6 +3,7 @@ import Foundation
 import ImageIO
 import Petrel
 import PetrelBluemoji
+import Synchronization
 import Testing
 import UniformTypeIdentifiers
 @testable import BluemojiKit
@@ -11,12 +12,42 @@ private final class CatalogProtocol: URLProtocol {
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func startLoading() {
-    guard let url = request.url, request.httpMethod == "GET", request.value(forHTTPHeaderField: "Authorization") == nil
+    guard let url = request.url, request.httpMethod == "GET",
+          request.value(forHTTPHeaderField: "Authorization") == nil,
+          request.cachePolicy == .reloadIgnoringLocalCacheData
     else { client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return }
     let (code, data) = BluemojiCatalogTests.response(url)
     let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+
+private final class RedirectProtocol: URLProtocol {
+  static let followedRedirect = Mutex(false)
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    if url.host == "evil.test" {
+      Self.followedRedirect.withLock { $0 = true }
+      let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: Data())
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    let target = URL(string: "https://evil.test/leaked")!
+    let redirect = HTTPURLResponse(
+      url: url, statusCode: 302, httpVersion: nil,
+      headerFields: ["Location": target.absoluteString])!
+    client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: redirect)
     client?.urlProtocolDidFinishLoading(self)
   }
   override func stopLoading() {}
@@ -347,5 +378,164 @@ struct BluemojiCatalogTests {
         uploadBlob: { _ in Issue.record("Unexpected upload"); throw BluemojiError.uploadFailed },
         createRecord: { _ in Issue.record("Unexpected create"); throw BluemojiError.uploadFailed })
     }
+  }
+
+  @Test func defaultSessionIsIsolated() {
+    let defaultCatalog = BluemojiCatalog()
+    let defaultRenderer = BluemojiRenderer()
+    #expect(defaultCatalog.session === BluemojiTransport.defaultSession)
+    #expect(defaultRenderer.session === BluemojiTransport.defaultSession)
+    #expect(defaultCatalog.session !== URLSession.shared)
+
+    let config = defaultCatalog.session.configuration
+    #expect(config.httpCookieAcceptPolicy == .never)
+    #expect(config.httpShouldSetCookies == false)
+    #expect(config.httpCookieStorage == nil)
+    #expect(config.urlCache == nil)
+    #expect(config.requestCachePolicy == .reloadIgnoringLocalCacheData)
+    #expect(config.timeoutIntervalForRequest > 0)
+    #expect(config.timeoutIntervalForResource >= config.timeoutIntervalForRequest)
+    #expect(defaultCatalog.session.delegate is BluemojiTransport.NoRedirectDelegate)
+  }
+
+  @Test func defaultTransportRefusesRedirects() async {
+    RedirectProtocol.followedRedirect.withLock { $0 = false }
+    let session = BluemojiTransport.makeSession(protocolClasses: [RedirectProtocol.self])
+    defer { session.invalidateAndCancel() }
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://example.test")!),
+      session: session)
+    await #expect(throws: URLError.self) {
+      try await client.item(did: Self.did, name: ":test1:")
+    }
+    let renderer = BluemojiRenderer(
+      configuration: .init(host: URL(string: "https://example.test")!),
+      session: session)
+    let verified = await renderer.verify(did: Self.did, name: ":test1:")
+    #expect(verified == nil)
+    #expect(RedirectProtocol.followedRedirect.withLock { $0 } == false)
+  }
+
+  @Test func rejectsNonHTTPSAndHostlessHosts() async throws {
+    let validClient = catalog()
+    let validItem = try await validClient.item(did: Self.did, name: ":test1:")
+    let badHosts = [
+      URL(string: "http://moji.blue")!,
+      URL(string: "file:///etc/passwd")!,
+      URL(string: "https:///no-host")!,
+    ]
+    for badHost in badHosts {
+      let config = BluemojiConfiguration(host: badHost)
+      #expect(throws: BluemojiError.unavailable) {
+        try config.requestURL("blue.moji.collection.getItem", ["repo": Self.did, "name": ":test1:"])
+      }
+      let badCatalog = BluemojiCatalog(configuration: config, session: validClient.session)
+      await #expect(throws: BluemojiError.unavailable) {
+        try await badCatalog.item(did: Self.did, name: ":test1:")
+      }
+      await #expect(throws: BluemojiError.unavailable) {
+        try await badCatalog.imageData(for: validItem)
+      }
+      await #expect(throws: BluemojiError.unavailable) {
+        try await badCatalog.rasterData(badHost.appending(path: "img"), sticker: false)
+      }
+    }
+  }
+
+  @Test func readCacheCancelsUnderlyingTaskOnlyWhenAllWaitersCancel() async throws {
+    actor Gate {
+      private(set) var started = false
+      private(set) var cancelled = false
+      private var startWaiters: [CheckedContinuation<Void, Never>] = []
+      private var releaseWaiters: [CheckedContinuation<Void, Error>] = []
+      private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+
+      func markStarted() {
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+      }
+
+      func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+      }
+
+      func waitForRelease() async throws {
+        try await withTaskCancellationHandler {
+          try await withCheckedThrowingContinuation { continuation in
+            if Task.isCancelled {
+              continuation.resume(throwing: CancellationError())
+            } else {
+              releaseWaiters.append(continuation)
+            }
+          }
+        } onCancel: {
+          Task { await self.markCancelled() }
+        }
+      }
+
+      func release() {
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+      }
+
+      func markCancelled() {
+        cancelled = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume(throwing: CancellationError()) }
+        let cWaiters = cancelWaiters
+        cancelWaiters.removeAll()
+        cWaiters.forEach { $0.resume() }
+      }
+
+      func waitUntilCancelled() async {
+        if cancelled { return }
+        await withCheckedContinuation { cancelWaiters.append($0) }
+      }
+    }
+
+    let cache = BluemojiReadCache<String, Int>(limit: 4, lifetime: .seconds(30))
+
+    // Cancelling one of two waiters leaves the shared fetch running for the remaining waiter.
+    let sharedGate = Gate()
+    let first = Task {
+      try await cache.value(for: "shared") {
+        await sharedGate.markStarted()
+        try await sharedGate.waitForRelease()
+        return 42
+      }
+    }
+    await sharedGate.waitUntilStarted()
+    let second = Task {
+      try await cache.value(for: "shared") {
+        Issue.record("Unexpected duplicate load for shared key")
+        return 99
+      }
+    }
+    try await Task.sleep(for: .milliseconds(20))
+    first.cancel()
+    await #expect(throws: CancellationError.self) { try await first.value }
+    #expect(await sharedGate.cancelled == false)
+    await sharedGate.release()
+    #expect(try await second.value == 42)
+
+    // Cancelling the sole waiter cancels the underlying load task.
+    let soloGate = Gate()
+    let solo = Task {
+      try await cache.value(for: "solo") {
+        await soloGate.markStarted()
+        try await soloGate.waitForRelease()
+        return 7
+      }
+    }
+    await soloGate.waitUntilStarted()
+    solo.cancel()
+    await #expect(throws: CancellationError.self) { try await solo.value }
+    await soloGate.waitUntilCancelled()
+    #expect(await soloGate.cancelled == true)
   }
 }

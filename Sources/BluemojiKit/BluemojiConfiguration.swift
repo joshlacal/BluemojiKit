@@ -13,8 +13,18 @@ public struct BluemojiConfiguration: Sendable {
     self.maximumDimension = maximumDimension
   }
 
+  func validatedHost() throws -> URL {
+    guard host.scheme?.lowercased() == "https",
+          let hostName = host.host, !hostName.isEmpty
+    else {
+      throw BluemojiError.unavailable
+    }
+    return host
+  }
+
   func requestURL(_ method: String, _ parameters: [String: String?]) throws -> URL {
-    let endpoint = host.appending(path: "xrpc").appending(component: method)
+    let baseHost = try validatedHost()
+    let endpoint = baseHost.appending(path: "xrpc").appending(component: method)
     guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
       throw BluemojiError.unavailable
     }

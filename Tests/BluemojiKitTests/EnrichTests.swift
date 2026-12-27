@@ -25,6 +25,33 @@ final class StubURLProtocol: URLProtocol {
   override func stopLoading() {}
 }
 
+final class HoldImageURLProtocol: URLProtocol {
+  static let started = Mutex(0)
+  static let stopped = Mutex(0)
+  nonisolated(unsafe) static var active: HoldImageURLProtocol?
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    Self.started.withLock { $0 += 1 }
+    Self.active = self
+  }
+  override func stopLoading() {
+    Self.stopped.withLock { $0 += 1 }
+    if Self.active === self {
+      Self.active = nil
+    }
+  }
+
+  func deliver(_ data: Data) {
+    guard let url = request.url else { return }
+    let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+}
+
 @Suite("Enrich", .serialized)
 struct EnrichTests {
   static let did = "did:plc:w5pfavrjij2ax3ur34tvbkg2"
@@ -207,5 +234,127 @@ struct EnrichTests {
     let out = await renderer.enrich(
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
     #expect(String(out.characters) == "hi :test1:")
+  }
+
+  @Test("oversized verify response fails gracefully and keeps the alias text")
+  func oversizedVerifyResponse() async {
+    let oversized = Data(repeating: UInt8(ascii: " "), count: BluemojiRenderer.maximumVerificationBytes + 1)
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, oversized) }
+      Issue.record("Unexpected raster fetch after oversized verify")
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let verified = await renderer.verify(did: Self.did, name: ":test1:")
+    #expect(verified == nil)
+    let out = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(String(out.characters) == "hi :test1:")
+  }
+
+  @Test("non-HTTPS host never performs network requests and keeps alias text")
+  func nonHTTPSHost() async {
+    StubURLProtocol.handler = { _ in
+      Issue.record("Non-HTTPS host reached the network")
+      return (200, Self.getItemJSON(adult: false))
+    }
+    let renderer = BluemojiRenderer(
+      configuration: BluemojiConfiguration(host: URL(string: "http://moji.blue")!),
+      session: Self.session())
+    let out = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(String(out.characters) == "hi :test1:")
+  }
+
+  @Test("caps the number of Bluemoji facets processed per post")
+  func capsFacetsPerPost() async {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let total = BluemojiRenderer.maximumClaimsPerPost + 5
+    let token = ":test1:"
+    let text = Array(repeating: token, count: total).joined(separator: " ")
+    var facets: [AppBskyRichtextFacet] = []
+    var byteOffset = 0
+    for _ in 0..<total {
+      let end = byteOffset + token.utf8.count
+      facets.append(AppBskyRichtextFacet(
+        index: .init(byteStart: byteOffset, byteEnd: end),
+        features: Self.facet().features))
+      byteOffset = end + 1
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let output = await renderer.enrich(AttributedString(text), text: text, facets: facets, allowAdult: false)
+    let rendered = String(output.characters)
+    let replacedCount = rendered.filter { $0 == "\u{FFFC}" }.count
+    let remainingAliases = rendered.components(separatedBy: token).count - 1
+    #expect(replacedCount == BluemojiRenderer.maximumClaimsPerPost)
+    #expect(remainingAliases == 5)
+  }
+
+  @Test("cancelling enrich returns base text unchanged without starting network work")
+  func cancelledEnrichStopsPromptly() async {
+    let calls = Mutex(0)
+    StubURLProtocol.handler = { _ in
+      calls.withLock { $0 += 1 }
+      return (200, Self.getItemJSON(adult: false))
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let text = "hi :test1:"
+    let task = Task {
+      try? await Task.sleep(for: .milliseconds(50))
+      return await renderer.enrich(AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    }
+    task.cancel()
+    let result = await task.value
+    #expect(String(result.characters) == text)
+    #expect(calls.withLock { $0 } == 0)
+  }
+
+  @Test("glyph cancels in-flight download only when all callers cancel")
+  func glyphCancellationCoalescing() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [HoldImageURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let renderer = BluemojiRenderer(session: session)
+    let item1 = VerifiedItem(
+      did: Self.did, name: ":cancel1:", alt: "cancel1", adultOnly: false,
+      png128CID: Self.cid, webp128CID: nil, animated128CID: nil)
+
+    // Cancelling the sole caller cancels the underlying URLProtocol load.
+    HoldImageURLProtocol.started.withLock { $0 = 0 }
+    HoldImageURLProtocol.stopped.withLock { $0 = 0 }
+    let solo = Task { await renderer.glyph(for: item1) }
+    while HoldImageURLProtocol.started.withLock({ $0 }) == 0 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    solo.cancel()
+    #expect(await solo.value == nil)
+    while HoldImageURLProtocol.stopped.withLock({ $0 }) == 0 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(HoldImageURLProtocol.stopped.withLock { $0 } == 1)
+
+    // Cancelling one of two callers lets the remaining caller receive the glyph.
+    HoldImageURLProtocol.started.withLock { $0 = 0 }
+    HoldImageURLProtocol.stopped.withLock { $0 = 0 }
+    let item2 = VerifiedItem(
+      did: Self.did, name: ":shared2:", alt: "shared2", adultOnly: false,
+      png128CID: Self.cid, webp128CID: nil, animated128CID: nil)
+    let first = Task { await renderer.glyph(for: item2) }
+    while HoldImageURLProtocol.started.withLock({ $0 }) == 0 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let second = Task { await renderer.glyph(for: item2) }
+    try await Task.sleep(for: .milliseconds(20))
+    first.cancel()
+    #expect(await first.value == nil)
+    #expect(HoldImageURLProtocol.stopped.withLock { $0 } == 0)
+    HoldImageURLProtocol.active?.deliver(Self.samplePNG())
+    #expect(await second.value != nil)
+    #expect(HoldImageURLProtocol.started.withLock { $0 } == 1)
   }
 }

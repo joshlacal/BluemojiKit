@@ -25,19 +25,25 @@ public actor BluemojiRenderer {
   }
 
   /// Image bytes can stay unchanged while their accessible description changes.
-  private struct GlyphKey: Hashable {
+  private struct GlyphKey: Hashable, Sendable {
     let identifier: String
     let description: String
   }
 
+  static let maximumVerificationBytes = 65_536
+  static let maximumClaimsPerPost = 32
+  static let enrichBatchSize = 4
+
   private let configuration: BluemojiConfiguration
-  private let session: URLSession
+  let session: URLSession
   private let catalog: BluemojiCatalog
   private let itemCache: BluemojiReadCache<ItemKey, VerifiedItem>
-  private var glyphCache = BoundedCache<GlyphKey, NSAdaptiveImageGlyph>(limit: 256)
-  private var glyphTasks: [GlyphKey: Task<NSAdaptiveImageGlyph?, Never>] = [:]
+  private let glyphCache = BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>(limit: 256)
 
-  public init(configuration: BluemojiConfiguration = .default, session: URLSession = .shared) {
+  public init(
+    configuration: BluemojiConfiguration = .default,
+    session: URLSession = BluemojiTransport.defaultSession
+  ) {
     self.init(configuration: configuration, session: session, verificationLifetime: .seconds(30))
   }
 
@@ -61,34 +67,75 @@ public actor BluemojiRenderer {
     facets: [AppBskyRichtextFacet],
     allowAdult: Bool
   ) async -> AttributedString {
+    guard !Task.isCancelled else { return base }
     let claims = BluemojiFacet.claims(in: facets, allowAdult: allowAdult)
+      .prefix(Self.maximumClaimsPerPost)
     guard !claims.isEmpty, String(base.characters).utf8.elementsEqual(text.utf8) else { return base }
 
-    struct Replacement { let charStart: Int; let charEnd: Int; let run: AttributedString }
-    var replacements: [Replacement] = []
+    struct ValidClaim {
+      let key: ItemKey
+      let charStart: Int
+      let charEnd: Int
+    }
+    var validClaims: [ValidClaim] = []
+    // The AppView may not have indexed a recent upload yet. Deduplicate lookups
+    // within this post only, so the next render can retry misses.
+    var uniqueKeys: [ItemKey] = []
+    var seenKeys: Set<ItemKey> = []
 
-    // The AppView may not have indexed a recent upload yet. Deduplicate misses
-    // within this post only, so the next render can retry.
-    var missing: Set<ItemKey> = []
     for claim in claims {
-      let key = ItemKey(did: claim.did, name: claim.name, record: claim.record)
       guard let cStart = Self.characterOffset(claim.byteStart, in: text),
             let cEnd = Self.characterOffset(claim.byteEnd, in: text), cStart < cEnd,
             text.utf8.dropFirst(claim.byteStart).prefix(claim.byteEnd - claim.byteStart)
               .elementsEqual(claim.name.utf8),
             facets.lazy.filter({ $0.index.byteStart < claim.byteEnd && $0.index.byteEnd > claim.byteStart })
-              .prefix(2).count == 1,
-            !missing.contains(key)
+              .prefix(2).count == 1
       else { continue }
-      guard let item = await verify(key) else {
-        missing.insert(key)
-        continue
+      let key = ItemKey(did: claim.did, name: claim.name, record: claim.record)
+      validClaims.append(ValidClaim(key: key, charStart: cStart, charEnd: cEnd))
+      if seenKeys.insert(key).inserted {
+        uniqueKeys.append(key)
       }
-      if item.adultOnly && !allowAdult { continue }            // gate → keep :alias:
-      guard let glyph = await glyph(for: item),
+    }
+    guard !validClaims.isEmpty else { return base }
+
+    var resolved: [ItemKey: NSAdaptiveImageGlyph] = [:]
+    for start in stride(from: 0, to: uniqueKeys.count, by: Self.enrichBatchSize) {
+      guard !Task.isCancelled else { return base }
+      let batch = uniqueKeys[start..<min(start + Self.enrichBatchSize, uniqueKeys.count)]
+      let batchResults = await withTaskGroup(of: (ItemKey, NSAdaptiveImageGlyph?).self) { group in
+        for key in batch {
+          group.addTask {
+            guard !Task.isCancelled,
+                  let item = await self.verify(key),
+                  !item.adultOnly || allowAdult,
+                  !Task.isCancelled,
+                  let glyph = await self.glyph(for: item)
+            else { return (key, nil) }
+            return (key, glyph)
+          }
+        }
+        var results: [(ItemKey, NSAdaptiveImageGlyph?)] = []
+        for await result in group {
+          results.append(result)
+        }
+        return results
+      }
+      for (key, glyph) in batchResults {
+        if let glyph {
+          resolved[key] = glyph
+        }
+      }
+    }
+
+    guard !Task.isCancelled else { return base }
+    struct Replacement { let charStart: Int; let charEnd: Int; let run: AttributedString }
+    var replacements: [Replacement] = []
+    for claim in validClaims {
+      guard let glyph = resolved[claim.key],
             let run = AttributedString(adaptiveImageGlyph: glyph)
       else { continue }
-      replacements.append(Replacement(charStart: cStart, charEnd: cEnd, run: run))
+      replacements.append(Replacement(charStart: claim.charStart, charEnd: claim.charEnd, run: run))
     }
     guard !replacements.isEmpty else { return base }
 
@@ -113,16 +160,14 @@ public actor BluemojiRenderer {
   }
 
   private func verify(_ key: ItemKey) async -> VerifiedItem? {
-    try? await itemCache.value(for: key) { [configuration, session] in
+    try? await itemCache.value(for: key) { [configuration, catalog] in
       let url = try configuration.requestURL(BlueMojiCollectionGetItem.typeIdentifier, [
         "repo": key.did,
         "name": BluemojiCatalog.lookupName(key.name, key: key.record?.uri.recordKey),
       ])
       // The local HTTP cache must not outlive our verification of labels and identity.
-      let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-      let (data, response) = try await session.data(for: request)
-      guard (response as? HTTPURLResponse)?.statusCode == 200,
-            let item = Self.decodeItem(data, record: key.record), item.did == key.did, item.name == key.name
+      let data = try await catalog.download(url, maximumBytes: Self.maximumVerificationBytes)
+      guard let item = Self.decodeItem(data, record: key.record), item.did == key.did, item.name == key.name
       else { throw BluemojiError.unavailable }
       return item
     }
@@ -162,35 +207,35 @@ public actor BluemojiRenderer {
     guard let cid = item.inlineCID, !item.did.isEmpty else { return nil }
     let alt = item.alt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let key = GlyphKey(identifier: "\(item.did)/\(cid)", description: alt.isEmpty ? item.name : alt)
-    if let cached = glyphCache.value(forKey: key) { return cached }
-
-    let glyph: NSAdaptiveImageGlyph?
-    if let inflight = glyphTasks[key] {
-      glyph = await inflight.value
-    } else {
-      let task = Task<NSAdaptiveImageGlyph?, Never> { await self.performGlyph(item: item, key: key) }
-      glyphTasks[key] = task
-      glyph = await task.value
-      glyphTasks[key] = nil
+    return try? await glyphCache.value(for: key) { [configuration, catalog] in
+      try await Self.performGlyph(item: item, key: key, configuration: configuration, catalog: catalog)
     }
-    if let glyph { glyphCache.set(glyph, forKey: key) }           // cache successes only
-    return glyph
   }
 
-  private func performGlyph(item: VerifiedItem, key: GlyphKey) async -> NSAdaptiveImageGlyph? {
-    guard let cid = item.inlineCID else { return nil }
-    let url = configuration.host
-      .appendingPathComponent("img")
-      .appendingPathComponent(item.did)
-      .appendingPathComponent(cid)
-    guard let data = try? await catalog.rasterData(url, sticker: false) else { return nil }
+  private static func performGlyph(
+    item: VerifiedItem,
+    key: GlyphKey,
+    configuration: BluemojiConfiguration,
+    catalog: BluemojiCatalog
+  ) async throws -> NSAdaptiveImageGlyph {
+    try Task.checkCancellation()
+    guard let cid = item.inlineCID else { throw BluemojiError.unavailable }
+    let baseHost = try configuration.validatedHost()
+    let url = baseHost
+      .appending(path: "img")
+      .appending(component: item.did)
+      .appending(component: cid)
+    let data = try await catalog.rasterData(url, sticker: false)
+    try Task.checkCancellation()
     // NSAdaptiveImageGlyph also interns descriptions by identifier. Keep
     // separate descriptions for the same blob without embedding alt text in IDs.
     let version = Data(SHA256.hash(data: Data(key.description.utf8))).base64EncodedString()
-    return AdaptiveImageGlyphForge.makeGlyph(
+    guard let glyph = AdaptiveImageGlyphForge.makeGlyph(
       imageData: data, contentIdentifier: "\(key.identifier)/\(version)",
       accessibilityDescription: key.description,
       maximumDimension: configuration.maximumDimension)
+    else { throw BluemojiError.invalidImage }
+    return glyph
   }
 
   // MARK: Helpers

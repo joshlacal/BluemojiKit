@@ -51,10 +51,13 @@ public struct BluemojiCatalog: Sendable {
 
   private let caches: Caches
 
-  public init(configuration: BluemojiConfiguration = .default, session: URLSession = .shared) {
+  public init(
+    configuration: BluemojiConfiguration = .default,
+    session: URLSession = BluemojiTransport.defaultSession
+  ) {
     self.configuration = configuration
     self.session = session
-    self.caches = session === URLSession.shared ? .shared : Caches()
+    self.caches = session === BluemojiTransport.defaultSession ? .shared : Caches()
   }
 
   /// An empty query browses the requested account, or weekly trending items.
@@ -204,13 +207,19 @@ public struct BluemojiCatalog: Sendable {
 
   /// Download a raster rendition for a local canvas or attachment.
   public func imageData(for item: BluemojiItem, sticker: Bool = false) async throws -> Data {
+    let baseHost = try configuration.validatedHost()
     guard let url = sticker ? item.stickerURL : item.imageURL,
-          url.host == configuration.host.host, url.scheme == configuration.host.scheme,
-          url.port == configuration.host.port else { throw BluemojiError.unavailable }
+          url.scheme?.lowercased() == "https",
+          url.host?.lowercased() == baseHost.host?.lowercased(),
+          url.port == baseHost.port else { throw BluemojiError.unavailable }
     return try await rasterData(url, sticker: sticker)
   }
 
   func rasterData(_ url: URL, sticker: Bool) async throws -> Data {
+    let baseHost = try configuration.validatedHost()
+    guard url.scheme?.lowercased() == "https",
+          url.host?.lowercased() == baseHost.host?.lowercased(),
+          url.port == baseHost.port else { throw BluemojiError.unavailable }
     let limit = sticker ? 512_000 : 262_144
     let data = try await caches.assets.value(for: url) {
       try await checkedRaster(url, limit: limit)
@@ -236,14 +245,16 @@ public struct BluemojiCatalog: Sendable {
     return try JSONDecoder().decode(T.self, from: data)
   }
 
-  private func download(_ url: URL, maximumBytes: Int) async throws -> Data {
-    let (bytes, response) = try await session.bytes(from: url)
+  func download(_ url: URL, maximumBytes: Int) async throws -> Data {
+    let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+    let (bytes, response) = try await session.bytes(for: request)
     guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
     if [400, 404, 410].contains(response.statusCode) { throw BluemojiError.unavailable }
     guard response.statusCode == 200 else { throw URLError(.badServerResponse) }
-    guard response.expectedContentLength <= maximumBytes else { throw BluemojiError.tooLarge }
+    guard response.expectedContentLength <= Int64(maximumBytes) else { throw BluemojiError.tooLarge }
     var data = Data(capacity: max(0, Int(response.expectedContentLength)))
     for try await byte in bytes {
+      try Task.checkCancellation()
       guard data.count < maximumBytes else { throw BluemojiError.tooLarge }
       data.append(byte)
     }
