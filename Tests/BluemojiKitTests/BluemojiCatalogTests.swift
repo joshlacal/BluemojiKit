@@ -1,8 +1,10 @@
+import CoreGraphics
 import Foundation
 import ImageIO
 import Petrel
 import PetrelBluemoji
 import Testing
+import UniformTypeIdentifiers
 @testable import BluemojiKit
 
 private final class CatalogProtocol: URLProtocol {
@@ -231,6 +233,54 @@ struct BluemojiCatalogTests {
       let large = try await client.imageData(for: item, sticker: true)
       #expect(large == sent.last)
     }
+  }
+
+  @Test func detailedPhoto() async throws {
+    // An incompressible photo with a transparent left edge. At 512×448 even
+    // its RGB samples alone exceed the sticker budget.
+    let space = CGColorSpaceCreateDeviceRGB()
+    let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let canvas = try #require(CGContext(data: nil, width: 512, height: 448, bitsPerComponent: 8,
+      bytesPerRow: 512 * 4, space: space, bitmapInfo: format))
+    canvas.clear(CGRect(x: 0, y: 0, width: 512, height: 448))
+    let pixels = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
+    var seed: UInt32 = 42
+    for pixel in 0..<(512 * 448) where pixel % 512 >= 32 {
+      seed = 1664525 &* seed &+ 1013904223
+      for channel in 0..<3 {
+        pixels[4 * pixel + channel] = UInt8(truncatingIfNeeded: seed >> (8 * (channel + 1)))
+      }
+      pixels[4 * pixel + 3] = 255
+    }
+    let raw = NSMutableData()
+    let encoder = try #require(CGImageDestinationCreateWithData(raw, UTType.png.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(encoder, try #require(canvas.makeImage()), nil)
+    try #require(CGImageDestinationFinalize(encoder))
+    #expect(raw.length > 512_000)
+
+    var sent = [Data]()
+    let client = catalog(host: "photo.test")
+    let item = try await client.publish(
+      did: Self.did, name: "test1", alt: "Photo", imageData: raw as Data, sticker: true,
+      uploadBlob: { data in
+        sent.append(data)
+        let cid = sent.count == 1 ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+      }, createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    try #require(sent.count == 2)
+    #expect(item.stickerEmbed != nil)
+    #expect(sent[0].count <= 128_000)
+    #expect(sent[1].count <= 512_000)
+    let source = try #require(CGImageSourceCreateWithData(sent[1] as CFData, nil))
+    let sticker = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    #expect((352..<512).contains(sticker.width))
+    #expect(sticker.height * 8 == sticker.width * 7)
+    canvas.clear(CGRect(x: 0, y: 0, width: 512, height: 448))
+    canvas.draw(sticker, in: CGRect(x: 0, y: 0, width: 512, height: 448))
+    #expect(pixels[3] == 0)
+    #expect(pixels[256 * 4 + 3] == 255)
   }
 
   @Test func trendingErrorsStayDistinctFromEmptyResults() async throws {

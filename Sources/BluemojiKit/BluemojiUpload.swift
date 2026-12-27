@@ -46,7 +46,7 @@ extension BluemojiCatalog {
 
     // Check both renditions before any network calls.
     let small = try Self.png(source, edge: 128, limit: 128_000)
-    let large = sticker ? try Self.png(source, edge: 512, limit: 512_000) : nil
+    let large = sticker ? try Self.png(source, edge: 512, limit: 512_000, fallbackEdges: [448, 384, 352]) : nil
     func send(_ data: Data) async throws -> Blob {
       try Task.checkCancellation()
       let blob = try await uploadBlob(data)
@@ -92,7 +92,9 @@ extension BluemojiCatalog {
 
   /// Downsample first to bound working memory. Redrawing onto a fresh sRGB
   /// canvas respects orientation and transparency and drops all source metadata.
-  private static func png(_ source: CGImageSource, edge: Int, limit: Int) throws -> Data {
+  private static func png(
+    _ source: CGImageSource, edge: Int, limit: Int, fallbackEdges: [Int] = []
+  ) throws -> Data {
     let options: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
       kCGImageSourceCreateThumbnailWithTransform: true,
@@ -101,6 +103,18 @@ extension BluemojiCatalog {
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
       throw BluemojiError.invalidImage
     }
+    // stickerFormats_v0 prefers 512 px but permits smaller renditions. Always
+    // redraw from this upright thumbnail, never from an earlier reduction.
+    // The final 352 px square needs just 495,616 raw RGBA bytes before encoding.
+    for target in [edge] + fallbackEdges {
+      try Task.checkCancellation()
+      let data = try renderPNG(image, edge: target)
+      if data.count <= limit { return data }
+    }
+    throw BluemojiError.tooLarge
+  }
+
+  private static func renderPNG(_ image: CGImage, edge: Int) throws -> Data {
     let scale = Double(edge) / Double(max(image.width, image.height))
     let width = max(1, Int((Double(image.width) * scale).rounded()))
     let height = max(1, Int((Double(image.height) * scale).rounded()))
@@ -116,7 +130,6 @@ extension BluemojiCatalog {
       buffer, UTType.png.identifier as CFString, 1, nil) else { throw BluemojiError.invalidImage }
     CGImageDestinationAddImage(destination, rendered, nil)
     guard CGImageDestinationFinalize(destination) else { throw BluemojiError.invalidImage }
-    guard buffer.length <= limit else { throw BluemojiError.tooLarge }
     return buffer as Data
   }
 }
