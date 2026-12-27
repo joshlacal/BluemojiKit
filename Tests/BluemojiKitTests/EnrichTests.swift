@@ -54,13 +54,17 @@ struct EnrichTests {
     return URLSession(configuration: config)
   }
 
-  /// Facet claim over ":test1:" in "hi :test1:" (bytes 3..10).
-  static func facet() -> AppBskyRichtextFacet {
+  /// Facet claim over ":test1:" in "hi :test1:" (bytes 3..10) by default.
+  static func facet(
+    byteStart: Int = 3,
+    byteEnd: Int = 10,
+    name: String = ":test1:"
+  ) -> AppBskyRichtextFacet {
     AppBskyRichtextFacet(
-      index: AppBskyRichtextFacet.ByteSlice(byteStart: 3, byteEnd: 10),
+      index: AppBskyRichtextFacet.ByteSlice(byteStart: byteStart, byteEnd: byteEnd),
       features: [.unexpected(.data(.object([
         "$type": .string("blue.moji.richtext.facet"),
-        "did": .string(did), "name": .string(":test1:"),
+        "did": .string(did), "name": .string(name),
       ])))])
   }
 
@@ -97,6 +101,69 @@ struct EnrichTests {
     let out = await renderer.enrich(
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
     #expect(String(out.characters) == "hi \u{FFFC}")
+  }
+
+  @Test("splices a glyph over valid disambiguated alias spans")
+  func disambiguatedSpans() async {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let maxSuffix = String(repeating: "a", count: 258 - ":test1-:".utf8.count)
+    let tokens = [
+      ":test1-2:", ":test1_2:", ":test1~2:", ":test1.2:",
+      ":test1@alice:", ":test1/2:", ":test1:2:",
+      ":alice:test1:", ":alice.bsky.social:test1:", ":2-test1:",
+      ":test1-\(maxSuffix):",
+    ]
+    for token in tokens {
+      let text = "hi \(token)"
+      let facet = Self.facet(byteStart: 3, byteEnd: 3 + token.utf8.count)
+      let out = await renderer.enrich(
+        AttributedString(text), text: text, facets: [facet], allowAdult: false)
+      #expect(String(out.characters) == "hi \u{FFFC}")
+    }
+  }
+
+  @Test("rejects invalid disambiguated spans and malformed claim names without network calls")
+  func invalidDisambiguatedSpans() async {
+    StubURLProtocol.handler = { _ in
+      Issue.record("Unsafe claim reached the network")
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let oversizedSuffix = String(repeating: "a", count: 259 - ":test1-:".utf8.count)
+    let samples: [(String, String)] = [
+      (":other:", ":test1:"),
+      (":test12:", ":test1:"),
+      (":mytest1:", ":test1:"),
+      (":test1: extra", ":test1:"),
+      (":test1-:", ":test1:"),
+      (":-test1:", ":test1:"),
+      (":alice::test1:", ":test1:"),
+      (":test1::2:", ":test1:"),
+      (":test1 -2:", ":test1:"),
+      (":test1\n-2:", ":test1:"),
+      ("test1-2", ":test1:"),
+      (":test1-2", ":test1:"),
+      (":test1-\(oversizedSuffix):", ":test1:"),
+      ("::", "::"),
+      (":", ":"),
+      ("test1", "test1"),
+      (":test1", ":test1"),
+      ("test1:", "test1:"),
+      (":a:b:", ":a:b:"),
+      (":a b:", ":a b:"),
+    ]
+    for (token, claimName) in samples {
+      let text = "hi \(token)"
+      let facet = Self.facet(byteStart: 3, byteEnd: 3 + token.utf8.count, name: claimName)
+      let output = await renderer.enrich(
+        AttributedString(text), text: text, facets: [facet], allowAdult: false)
+      #expect(String(output.characters) == text)
+    }
   }
 
   @Test("adultOnly without allowAdult keeps the alias text")

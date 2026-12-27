@@ -74,8 +74,9 @@ public actor BluemojiRenderer {
       let key = ItemKey(did: claim.did, name: claim.name, record: claim.record)
       guard let cStart = Self.characterOffset(claim.byteStart, in: text),
             let cEnd = Self.characterOffset(claim.byteEnd, in: text), cStart < cEnd,
-            text.utf8.dropFirst(claim.byteStart).prefix(claim.byteEnd - claim.byteStart)
-              .elementsEqual(claim.name.utf8),
+            let uStart = text.utf8.index(text.utf8.startIndex, offsetBy: claim.byteStart, limitedBy: text.utf8.endIndex),
+            let uEnd = text.utf8.index(text.utf8.startIndex, offsetBy: claim.byteEnd, limitedBy: text.utf8.endIndex),
+            Self.matchesAliasSpan(text[uStart..<uEnd], claimName: claim.name),
             facets.lazy.filter({ $0.index.byteStart < claim.byteEnd && $0.index.byteEnd > claim.byteStart })
               .prefix(2).count == 1,
             !missing.contains(key)
@@ -194,6 +195,45 @@ public actor BluemojiRenderer {
   }
 
   // MARK: Helpers
+
+  private static let disambiguationSeparators: Set<Character> = ["-", "_", "~", ".", "@", "/", ":"]
+
+  /// Accepts exact canonical alias matches and single colon-delimited disambiguated
+  /// tokens that preserve the canonical stem with a separator-delimited prefix or suffix.
+  static func matchesAliasSpan(_ span: Substring, claimName: String) -> Bool {
+    guard claimName.hasPrefix(":"), claimName.hasSuffix(":"),
+          claimName.count > 2, claimName.utf8.count <= 258,
+          !claimName.dropFirst().dropLast().contains(":"),
+          !claimName.contains(where: { $0.isWhitespace || $0.isNewline })
+    else { return false }
+
+    if span.utf8.elementsEqual(claimName.utf8) { return true }
+
+    guard span.hasPrefix(":"), span.hasSuffix(":"),
+          span.count > 2, span.utf8.count <= 258,
+          !span.contains("::"),
+          !span.contains(where: { $0.isWhitespace || $0.isNewline })
+    else { return false }
+
+    let stem = claimName.dropFirst().dropLast()
+    let body = span.dropFirst().dropLast()
+
+    if body.hasPrefix(stem) {
+      let suffix = body.dropFirst(stem.count)
+      if let separator = suffix.first, disambiguationSeparators.contains(separator),
+         !suffix.dropFirst().isEmpty {
+        return true
+      }
+    }
+    if body.hasSuffix(stem) {
+      let prefix = body.dropLast(stem.count)
+      if let separator = prefix.last, disambiguationSeparators.contains(separator),
+         !prefix.dropLast().isEmpty {
+        return true
+      }
+    }
+    return false
+  }
 
   /// UTF-8 byte offset in `text` → character offset (for `AttributedString` indexing).
   static func characterOffset(_ byteOffset: Int, in text: String) -> Int? {

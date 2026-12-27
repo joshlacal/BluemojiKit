@@ -31,6 +31,11 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
   }
 
   /// Supply the actual byte count if you disambiguate two collections' identical aliases.
+  ///
+  /// Disambiguated tokens must be single colon-delimited tokens up to 258 UTF-8 bytes
+  /// with no whitespace, newlines, or empty `::` segments, keeping the canonical alias
+  /// stem with a non-empty prefix or suffix separated by `-`, `_`, `~`, `.`, `@`, `/`,
+  /// or `:` (for example, `:alias-2:` or `:handle:alias:`).
   public func facet(byteStart: Int, byteCount: Int? = nil) -> AppBskyRichtextFacet {
     let feature = BlueMojiRichtextFacet(
       did: did, name: name, alt: alt, adultOnly: adultOnly,

@@ -129,6 +129,26 @@ struct BluemojiCatalogTests {
     #expect(BluemojiRenderer.decodeItem(EnrichTests.getItemJSON(adult: false), record: claim.record) == nil)
   }
 
+  @Test func disambiguatedFacetRendersWithRenderer() async throws {
+    let client = catalog()
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [CatalogProtocol.self]
+    let renderer = BluemojiRenderer(session: URLSession(configuration: config))
+
+    for token in [":test1-2:", ":test1_2:", ":alice:test1:"] {
+      let text = "hi \(token)"
+      let wire = try JSONEncoder().encode(item.facet(byteStart: 3, byteCount: token.utf8.count))
+      let facet = try JSONDecoder().decode(AppBskyRichtextFacet.self, from: wire)
+      let claim = try #require(BluemojiFacet.claims(in: [facet]).first)
+      #expect(claim.name == ":test1:")
+      #expect(claim.byteStart == 3 && claim.byteEnd == 3 + token.utf8.count)
+      let rendered = await renderer.enrich(
+        AttributedString(text), text: text, facets: [facet], allowAdult: false)
+      #expect(String(rendered.characters) == "hi \u{FFFC}")
+    }
+  }
+
   @Test func plusInAliasSurvivesAppViewDecoding() async throws {
     let client = catalog()
     let item = try await client.item(did: Self.did, name: ":é+b:")
