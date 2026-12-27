@@ -1,0 +1,82 @@
+name: CI
+
+# Runs Debug and Release unit tests with strict concurrency and warnings-as-errors,
+# and verifies Release builds against the iOS simulator SDK.
+# BLUEMOJI_LIVE is intentionally unset so LiveIntegrationTests remains skipped.
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PETREL_LOCAL_INTEGRATION: '0'
+
+jobs:
+  build-and-test:
+    name: Test and build SDKs
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      # Petrel 3 requires Swift 6.4.
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun swift --version
+
+      - name: Test Debug and Release on macOS
+        run: |
+          set -euo pipefail
+          xcrun swift test \
+            -Xswiftc -strict-concurrency=complete \
+            -Xswiftc -warnings-as-errors
+          xcrun swift test -c release \
+            -Xswiftc -strict-concurrency=complete \
+            -Xswiftc -warnings-as-errors
+
+      - name: Build iOS simulator SDK in Release
+        run: |
+          set -euo pipefail
+          canonical_developer_dir="$(cd "$DEVELOPER_DIR" && pwd -P)"
+          scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bluemojikit-platform-sdks.XXXXXX")"
+          trap 'rm -rf "$scratch"' EXIT
+
+          sdk_name="iphonesimulator"
+          triple="arm64-apple-ios18.0-simulator"
+          sdk_path="$(xcrun --sdk "$sdk_name" --show-sdk-path)"
+          canonical_sdk_path="$(cd "$sdk_path" && pwd -P)"
+          case "$canonical_sdk_path" in
+            "$canonical_developer_dir"/*) ;;
+            *)
+              echo "$sdk_name SDK is outside DEVELOPER_DIR: $sdk_path" >&2
+              exit 1
+              ;;
+          esac
+          sdk_version="$(xcrun --sdk "$sdk_name" --show-sdk-version)"
+          echo "Building Release for $triple against $sdk_name $sdk_version"
+          xcrun swift build \
+            --configuration release \
+            --triple "$triple" \
+            --sdk "$sdk_path" \
+            --scratch-path "$scratch/$sdk_name" \
+            -Xswiftc -strict-concurrency=complete \
+            -Xswiftc -warnings-as-errors
