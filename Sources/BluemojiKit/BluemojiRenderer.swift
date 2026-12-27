@@ -178,12 +178,11 @@ public actor BluemojiRenderer {
   }
 
   private func performGlyph(item: VerifiedItem, key: GlyphKey) async -> NSAdaptiveImageGlyph? {
-    guard let cid = item.inlineCID else { return nil }
-    let url = configuration.host
-      .appendingPathComponent("img")
-      .appendingPathComponent(item.did)
-      .appendingPathComponent(cid)
-    guard let data = try? await catalog.rasterData(url, sticker: false) else { return nil }
+    guard let cid = item.inlineCID,
+          let url = BluemojiMediaValidation.assetURL(
+            host: configuration.host, did: item.did, cid: cid)
+    else { return nil }
+    guard let data = try? await catalog.rasterData(url, expectedCID: cid, sticker: false) else { return nil }
     // NSAdaptiveImageGlyph also interns descriptions by identifier. Keep
     // separate descriptions for the same blob without embedding alt text in IDs.
     let version = Data(SHA256.hash(data: Data(key.description.utf8))).base64EncodedString()

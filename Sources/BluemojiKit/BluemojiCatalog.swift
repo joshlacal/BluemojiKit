@@ -204,24 +204,31 @@ public struct BluemojiCatalog: Sendable {
 
   /// Download a raster rendition for a local canvas or attachment.
   public func imageData(for item: BluemojiItem, sticker: Bool = false) async throws -> Data {
-    guard let url = sticker ? item.stickerURL : item.imageURL,
-          url.host == configuration.host.host, url.scheme == configuration.host.scheme,
-          url.port == configuration.host.port else { throw BluemojiError.unavailable }
-    return try await rasterData(url, sticker: sticker)
+    guard let expectedCID = sticker ? item.stickerCID : item.inlineCID,
+          let url = sticker ? item.stickerURL : item.imageURL,
+          BluemojiMediaValidation.isValidAssetURL(
+            url, host: configuration.host, did: item.did, expectedCID: expectedCID)
+    else { throw BluemojiError.unavailable }
+    return try await rasterData(url, expectedCID: expectedCID, sticker: sticker)
   }
 
-  func rasterData(_ url: URL, sticker: Bool) async throws -> Data {
+  func rasterData(_ url: URL, expectedCID: String, sticker: Bool) async throws -> Data {
     let limit = sticker ? 512_000 : 262_144
     let data = try await caches.assets.value(for: url) {
-      try await checkedRaster(url, limit: limit)
+      try await checkedRaster(url, expectedCID: expectedCID, limit: limit)
     }
     guard data.count <= limit else { throw BluemojiError.tooLarge }
     return data
   }
 
-  private func checkedRaster(_ url: URL, limit: Int) async throws -> Data {
-    let data = try await download(url, maximumBytes: limit)
-    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+  private func checkedRaster(_ url: URL, expectedCID: String, limit: Int) async throws -> Data {
+    let data = try await download(
+      url, maximumBytes: limit,
+      allowedContentTypes: BluemojiMediaValidation.allowedRasterContentTypes)
+    guard BluemojiMediaValidation.matchesCID(data, expectedCID: expectedCID),
+          let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let imageType = CGImageSourceGetType(source),
+          BluemojiMediaValidation.allowedImageTypes.contains(imageType as String),
           let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
           let width = metadata[kCGImagePropertyPixelWidth] as? Int,
           let height = metadata[kCGImagePropertyPixelHeight] as? Int,
@@ -236,11 +243,21 @@ public struct BluemojiCatalog: Sendable {
     return try JSONDecoder().decode(T.self, from: data)
   }
 
-  private func download(_ url: URL, maximumBytes: Int) async throws -> Data {
+  private func download(
+    _ url: URL,
+    maximumBytes: Int,
+    allowedContentTypes: Set<String>? = nil
+  ) async throws -> Data {
     let (bytes, response) = try await session.bytes(from: url)
     guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
     if [400, 404, 410].contains(response.statusCode) { throw BluemojiError.unavailable }
     guard response.statusCode == 200 else { throw URLError(.badServerResponse) }
+    if let allowedContentTypes {
+      guard let mimeType = BluemojiMediaValidation.normalizedMIMEType(
+              response.value(forHTTPHeaderField: "Content-Type")),
+            allowedContentTypes.contains(mimeType)
+      else { throw BluemojiError.invalidImage }
+    }
     guard response.expectedContentLength <= maximumBytes else { throw BluemojiError.tooLarge }
     var data = Data(capacity: max(0, Int(response.expectedContentLength)))
     for try await byte in bytes {

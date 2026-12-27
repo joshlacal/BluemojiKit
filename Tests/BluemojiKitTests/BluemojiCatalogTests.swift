@@ -13,8 +13,8 @@ private final class CatalogProtocol: URLProtocol {
   override func startLoading() {
     guard let url = request.url, request.httpMethod == "GET", request.value(forHTTPHeaderField: "Authorization") == nil
     else { client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return }
-    let (code, data) = BluemojiCatalogTests.response(url)
-    let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
+    let (code, data, headers) = BluemojiCatalogTests.response(url)
+    let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: data)
     client?.urlProtocolDidFinishLoading(self)
@@ -37,7 +37,13 @@ struct BluemojiCatalogTests {
     "stickerFormats":{"$type":"blue.moji.collection.item#stickerFormats_v0","png_512":\(blob)}}
     """
 
-  static func response(_ url: URL) -> (Int, Data) {
+  static let tamperedPNG = EnrichTests.sampleImage(type: .png, red: 0.9, green: 0.1, blue: 0.1)
+  static let sampleJPEG = EnrichTests.sampleImage(type: .jpeg)
+  static let jpegCID = EnrichTests.rawSHA256CID(for: sampleJPEG)
+  static let sampleTIFF = EnrichTests.sampleImage(type: .tiff)
+  static let tiffCID = EnrichTests.rawSHA256CID(for: sampleTIFF)
+
+  static func response(_ url: URL) -> (Int, Data, [String: String]?) {
     // The AppView decodes a literal plus as a space before percent-decoding.
     var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
     let encoded = components?.percentEncodedQuery
@@ -51,40 +57,68 @@ struct BluemojiCatalogTests {
         .replacingOccurrences(of: "test1", with: "sensitive")
       let other = fixture.replacingOccurrences(of: did, with: "did:plc:4prkargawaafljpw576fztej")
       if query("repo") == did {
-        return (200, Data("{\"items\":[\(other),\(fixture)]}".utf8))
+        return (200, Data("{\"items\":[\(other),\(fixture)]}".utf8), nil)
       }
       let historical = fixture.replacingOccurrences(of: "formats_v1", with: "formats_v0")
-      return (200, Data("{\"items\":[\(adult),\(historical),\(fixture)],\"cursor\":\"after\"}".utf8))
+      return (200, Data("{\"items\":[\(adult),\(historical),\(fixture)],\"cursor\":\"after\"}".utf8), nil)
     case "blue.moji.collection.listCollection":
       guard query("repo") == did, query("reverse") == "true", query("cursor") == "n+2=" else { break }
-      return (200, Data("{\"items\":[\(fixture)]}".utf8))
+      return (200, Data("{\"items\":[\(fixture)]}".utf8), nil)
     case "blue.moji.collection.getItem":
       if query("name") == ":é+b:", query("repo") == did {
         let item = fixture.replacingOccurrences(of: ":test1:", with: ":é+b:")
-        return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8))
+        return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8), nil)
       }
       if query("name") == ":café:", query("repo") == did {
         let international = fixture.replacingOccurrences(of: "/test1", with: "/xn--caf-dma")
           .replacingOccurrences(of: ":test1:", with: ":café:")
         let source = uri.replacingOccurrences(of: "/test1", with: "/xn--caf-dma")
-        return (200, Data("{\"uri\":\"\(source)\",\"item\":\(international)}".utf8))
+        return (200, Data("{\"uri\":\"\(source)\",\"item\":\(international)}".utf8), nil)
       }
-      if url.host == "throttled.test" { return (429, Data()) }
-      if url.host == "removed.test" { return (410, Data()) }
+      if url.host == "throttled.test" { return (429, Data(), nil) }
+      if url.host == "removed.test" { return (410, Data(), nil) }
+      if url.host == "jpeg.test" {
+        let item = fixture.replacingOccurrences(of: asset, with: jpegCID)
+        return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8), nil)
+      }
+      if url.host == "tiff.test" {
+        let item = fixture.replacingOccurrences(of: asset, with: tiffCID)
+        return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8), nil)
+      }
       guard query("repo") == did, ["test1", ":test1:"].contains(query("name") ?? "") else { break }
-      return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(fixture)}".utf8))
+      return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(fixture)}".utf8), nil)
     case "blue.moji.feed.getTrending":
       return (200, Data("""
         {"period":"week","items":[{"count":3,"emoji":{"uri":"\(uri)","cid":"\(cid)","name":":test1:",
         "formats":{"$type":"blue.moji.richtext.facet#formats_v1","png_128":"\(asset)"}}}]}
-        """.utf8))
+        """.utf8), nil)
     case asset:
-      if url.host == "upload.test" { return (404, Data()) }
-      return (200, url.host == "large.test" ? Data(count: 512_001) : EnrichTests.samplePNG())
+      switch url.host {
+      case "upload.test":
+        return (404, Data(), nil)
+      case "large.test":
+        return (200, Data(count: 512_001), ["Content-Type": "image/png"])
+      case "tampered.test":
+        return (200, tamperedPNG, ["Content-Type": "image/png"])
+      case "html.test":
+        return (200, EnrichTests.samplePNG(), ["Content-Type": "text/html; charset=utf-8"])
+      case "svg.test":
+        return (200, EnrichTests.samplePNG(), ["Content-Type": "image/svg+xml"])
+      case "nomime.test":
+        return (200, EnrichTests.samplePNG(), nil)
+      case "mimeparams.test":
+        return (200, EnrichTests.samplePNG(), ["Content-Type": "Image/PNG; charset=binary"])
+      default:
+        return (200, EnrichTests.samplePNG(), ["Content-Type": "image/png"])
+      }
+    case jpegCID:
+      return (200, sampleJPEG, ["Content-Type": "image/png"])
+    case tiffCID:
+      return (200, sampleTIFF, ["Content-Type": "image/png"])
     default:
       break
     }
-    return (404, Data())
+    return (404, Data(), nil)
   }
 
   func catalog(host: String = "example.test") -> BluemojiCatalog {
@@ -346,6 +380,92 @@ struct BluemojiCatalogTests {
         did: Self.did, name: "test1", alt: "image", imageData: Data(), sticker: false,
         uploadBlob: { _ in Issue.record("Unexpected upload"); throw BluemojiError.uploadFailed },
         createRecord: { _ in Issue.record("Unexpected create"); throw BluemojiError.uploadFailed })
+    }
+  }
+
+  @Test func cidv1MultihashValidation() {
+    let png = EnrichTests.samplePNG()
+    #expect(BluemojiMediaValidation.matchesCID(png, expectedCID: Self.asset))
+    #expect(!BluemojiMediaValidation.matchesCID(Self.tamperedPNG, expectedCID: Self.asset))
+    // Reject non-raw (dag-cbor) CIDs, uppercase, padding, non-'b' prefix, and non-canonical lengths.
+    let invalidCIDs = [
+      Self.cid,
+      Self.asset.uppercased(),
+      "B" + Self.asset.dropFirst(),
+      Self.asset + "==",
+      Self.asset + "a",
+      String(Self.asset.dropLast()),
+      "",
+    ]
+    for invalid in invalidCIDs {
+      #expect(BluemojiMediaValidation.sha256Digest(fromCID: invalid) == nil)
+      #expect(!BluemojiMediaValidation.matchesCID(png, expectedCID: invalid))
+    }
+  }
+
+  @Test func pathSegmentAndAssetURLValidation() {
+    let host = URL(string: "https://example.test")!
+    #expect(BluemojiMediaValidation.isValidPathSegment(Self.did))
+    #expect(BluemojiMediaValidation.isValidPathSegment("did:web:example.com"))
+    #expect(BluemojiMediaValidation.isValidPathSegment(Self.asset))
+    #expect(BluemojiMediaValidation.assetURL(host: host, did: Self.did, cid: Self.asset) != nil)
+
+    for bad in ["", ".", "..", "a/b", "a\\b", "a%2Fb", "a%2fb", "%2e%2e", "a b", "a?x=1", "a#frag"] {
+      #expect(!BluemojiMediaValidation.isValidPathSegment(bad))
+      #expect(BluemojiMediaValidation.assetURL(host: host, did: bad, cid: Self.asset) == nil)
+      #expect(BluemojiMediaValidation.assetURL(host: host, did: Self.did, cid: bad) == nil)
+    }
+
+    let validURL = URL(string: "https://example.test/img/\(Self.did)/\(Self.asset)")!
+    #expect(BluemojiMediaValidation.isValidAssetURL(validURL, host: host, did: Self.did, expectedCID: Self.asset))
+
+    let invalidURLs = [
+      URL(string: "https://example.test/other/\(Self.did)/\(Self.asset)")!,
+      URL(string: "https://example.test/prefix/img/\(Self.did)/\(Self.asset)")!,
+      URL(string: "https://example.test/img/\(Self.did)/\(Self.asset)/extra")!,
+      URL(string: "https://example.test/img/\(Self.did)/\(Self.asset)/")!,
+      URL(string: "https://example.test/img/\(Self.did)/\(Self.asset)?foo=1")!,
+      URL(string: "https://other.test/img/\(Self.did)/\(Self.asset)")!,
+    ]
+    for url in invalidURLs {
+      #expect(!BluemojiMediaValidation.isValidAssetURL(url, host: host, did: Self.did, expectedCID: Self.asset))
+    }
+  }
+
+  @Test func imageDataRejectsTamperedCIDAndDisallowedMedia() async throws {
+    for host in ["tampered.test", "html.test", "svg.test", "nomime.test", "jpeg.test", "tiff.test"] {
+      let client = catalog(host: host)
+      let item = try await client.item(did: Self.did, name: ":test1:")
+      await #expect(throws: BluemojiError.invalidImage) {
+        try await client.imageData(for: item, sticker: false)
+      }
+      await #expect(throws: BluemojiError.invalidImage) {
+        try await client.imageData(for: item, sticker: true)
+      }
+    }
+
+    let parameterized = catalog(host: "mimeparams.test")
+    let validItem = try await parameterized.item(did: Self.did, name: ":test1:")
+    let data = try await parameterized.imageData(for: validItem, sticker: false)
+    #expect(data == EnrichTests.samplePNG())
+  }
+
+  @Test func imageDataRejectsInvalidURLPaths() async throws {
+    let client = catalog()
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .withoutEscapingSlashes
+    let encoded = String(decoding: try encoder.encode(item), as: UTF8.self)
+    for badHost in ["https://example.test/prefix", "https://example.test/other/path"] {
+      let mutated = encoded.replacingOccurrences(of: "https://example.test", with: badHost)
+      #expect(mutated != encoded)
+      let tamperedItem = try JSONDecoder().decode(BluemojiItem.self, from: Data(mutated.utf8))
+      await #expect(throws: BluemojiError.unavailable) {
+        try await client.imageData(for: tamperedItem, sticker: false)
+      }
+      await #expect(throws: BluemojiError.unavailable) {
+        try await client.imageData(for: tamperedItem, sticker: true)
+      }
     }
   }
 }

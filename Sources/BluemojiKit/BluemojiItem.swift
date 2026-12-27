@@ -20,14 +20,20 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
   private let fullSize: BlueMojiEmbedSticker.Formats_v0?
   private let host: URL
 
-  public var imageURL: URL { asset(thumbnail) }
+  public var imageURL: URL { asset(thumbnail) ?? host }
   public var stickerURL: URL? {
-    guard let f = fullSize, let cid = f.png_512 ?? f.webp_512 ?? f.gif_512 ?? f.apng_512 else { return nil }
-    return asset(cid)
+    guard let cid = stickerCID else { return nil }
+    return BluemojiMediaValidation.assetURL(host: host, did: did, cid: cid)
   }
 
-  private func asset(_ cid: CIDString) -> URL {
-    host.appending(path: "img").appending(component: did).appending(component: cid.string)
+  var inlineCID: String { thumbnail.string }
+  var stickerCID: String? {
+    guard let f = fullSize, let cid = f.png_512 ?? f.webp_512 ?? f.gif_512 ?? f.apng_512 else { return nil }
+    return cid.string
+  }
+
+  private func asset(_ cid: CIDString) -> URL? {
+    BluemojiMediaValidation.assetURL(host: host, did: did, cid: cid.string)
   }
 
   /// Supply the actual byte count if you disambiguate two collections' identical aliases.
@@ -54,6 +60,7 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
     guard view.allowsDisplay, let uri = view.uri, let cid = view.cid,
           uri.collection == BlueMojiCollectionItem.typeIdentifier, uri.recordKey != nil,
           let did = try? DID(didString: uri.authority), view.did == nil || view.did == did,
+          BluemojiMediaValidation.isValidPathSegment(did.didString()),
           view.name.hasPrefix(":"), view.name.hasSuffix(":"),
           view.name.count > 2, view.name.utf8.count <= 258,
           !view.name.dropFirst().dropLast().contains(":"),
@@ -71,7 +78,8 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
     case .unexpected:
       return nil
     }
-    guard let thumbnail = inline.png_128 ?? inline.webp_128 ?? inline.gif_128 ?? inline.apng_128
+    guard let thumbnail = inline.png_128 ?? inline.webp_128 ?? inline.gif_128 ?? inline.apng_128,
+          BluemojiMediaValidation.isValidPathSegment(thumbnail.string)
     else { return nil }
     if case let .blueMojiCollectionItemStickerFormatsV0(f) = view.stickerFormats {
       fullSize = .init(png_512: f.png_512?.assetCID, webp_512: f.webp_512?.assetCID,

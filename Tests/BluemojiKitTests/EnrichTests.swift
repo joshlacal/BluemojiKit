@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import ImageIO
 import Petrel
@@ -11,13 +12,17 @@ import UniformTypeIdentifiers
 
 final class StubURLProtocol: URLProtocol {
   nonisolated(unsafe) static var handler: (@Sendable (URL) -> (Int, Data))?
+  nonisolated(unsafe) static var headersHandler: (@Sendable (URL) -> [String: String])?
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func startLoading() {
     guard let url = request.url, let (status, data) = Self.handler?(url) else {
       client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return
     }
-    let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+    let headers = Self.headersHandler?(url) ?? (
+      url.path.contains("/img/") ? ["Content-Type": "image/png"] : ["Content-Type": "application/json"]
+    )
+    let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: data)
     client?.urlProtocolDidFinishLoading(self)
@@ -28,21 +33,49 @@ final class StubURLProtocol: URLProtocol {
 @Suite("Enrich", .serialized)
 struct EnrichTests {
   static let did = "did:plc:w5pfavrjij2ax3ur34tvbkg2"
-  static let cid = "bafkreid2gz6qqan76e5ixrw2tgrwof5aqhulxj2gqptryn7j7s4og5vepm"
+  static let samplePNGData = sampleImage(type: .png)
+  static let cid = rawSHA256CID(for: samplePNGData)
 
-  static func getItemJSON(adult: Bool) -> Data {
+  static func rawSHA256CID(for data: Data) -> String {
+    let alphabet = Array("abcdefghijklmnopqrstuvwxyz234567".utf8)
+    var raw = Data([0x01, 0x55, 0x12, 0x20])
+    raw.append(contentsOf: SHA256.hash(data: data))
+    var encoded: [UInt8] = [UInt8(ascii: "b")]
+    var buffer: UInt32 = 0
+    var bits = 0
+    for byte in raw {
+      buffer = (buffer << 8) | UInt32(byte)
+      bits += 8
+      while bits >= 5 {
+        bits -= 5
+        encoded.append(alphabet[Int((buffer >> bits) & 0x1F)])
+      }
+    }
+    if bits > 0 {
+      encoded.append(alphabet[Int((buffer << (5 - bits)) & 0x1F)])
+    }
+    return String(decoding: encoded, as: UTF8.self)
+  }
+
+  static func getItemJSON(adult: Bool, cid: String = EnrichTests.cid) -> Data {
     """
     {"uri":"at://\(did)/blue.moji.collection.item/test1","item":{"$type":"blue.moji.collection.item#itemView","uri":"at://\(did)/blue.moji.collection.item/test1","cid":"bafyreigcbejsa3332dexqnqg5t5nx5d46g57u2nndfotuiwjsq3hvsmkfa","did":"\(did)","name":":test1:","alt":"test1","createdAt":"2026-07-08T19:13:10.369Z","formats":{"$type":"blue.moji.collection.item#formats_v1","png_128":{"ref":{"$link":"\(cid)"},"size":21278,"$type":"blob","mimeType":"image/png"}},"adultOnly":\(adult)}}
     """.data(using: .utf8)!
   }
 
-  static func samplePNG() -> Data {
+  static func samplePNG() -> Data { samplePNGData }
+
+  static func sampleImage(
+    type: UTType,
+    red: CGFloat = 0.1, green: CGFloat = 0.4, blue: CGFloat = 0.95
+  ) -> Data {
+    let alphaInfo: CGImageAlphaInfo = type == .jpeg ? .noneSkipLast : .premultipliedLast
     let ctx = CGContext(data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
-      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    ctx.setFillColor(CGColor(red: 0.1, green: 0.4, blue: 0.95, alpha: 1))
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: alphaInfo.rawValue)!
+    ctx.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: 1))
     ctx.fillEllipse(in: CGRect(x: 8, y: 8, width: 112, height: 112))
     let out = NSMutableData()
-    let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+    let dest = CGImageDestinationCreateWithData(out, type.identifier as CFString, 1, nil)!
     CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
     CGImageDestinationFinalize(dest)
     return out as Data
@@ -207,5 +240,101 @@ struct EnrichTests {
     let out = await renderer.enrich(
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
     #expect(String(out.characters) == "hi :test1:")
+  }
+
+  @Test("mismatched CID digest falls back to alias text")
+  func tamperedBlobFallsBackToAlias() async {
+    let tampered = Self.sampleImage(type: .png, red: 0.9, green: 0.1, blue: 0.1)
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, tampered) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let out = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(String(out.characters) == "hi :test1:")
+  }
+
+  @Test("disallowed or missing Content-Type falls back to alias text")
+  func disallowedContentTypeFallsBackToAlias() async {
+    defer { StubURLProtocol.headersHandler = nil }
+    let disallowedHeaders: [[String: String]] = [
+      ["Content-Type": "text/html; charset=utf-8"],
+      ["Content-Type": "image/svg+xml"],
+      ["Content-Type": "image/jpeg"],
+      [:],
+    ]
+    for headers in disallowedHeaders {
+      StubURLProtocol.handler = { url in
+        if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+        if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+        return (404, Data())
+      }
+      StubURLProtocol.headersHandler = { url in
+        url.path.contains("/img/") ? headers : ["Content-Type": "application/json"]
+      }
+      let renderer = BluemojiRenderer(session: Self.session())
+      let out = await renderer.enrich(
+        AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+      #expect(String(out.characters) == "hi :test1:")
+    }
+  }
+
+  @Test("Content-Type allowlist ignores case and MIME parameters")
+  func contentTypeParametersAndCaseAccepted() async {
+    defer { StubURLProtocol.headersHandler = nil }
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    StubURLProtocol.headersHandler = { url in
+      url.path.contains("/img/")
+        ? ["Content-Type": "IMAGE/PNG; charset=binary"]
+        : ["Content-Type": "application/json"]
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let out = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(String(out.characters) == "hi \u{FFFC}")
+  }
+
+  @Test("disallowed ImageIO formats fall back to alias text even with matching CID")
+  func disallowedImageFormatFallsBackToAlias() async {
+    for type in [UTType.jpeg, UTType.tiff] {
+      let bytes = Self.sampleImage(type: type)
+      let cid = Self.rawSHA256CID(for: bytes)
+      StubURLProtocol.handler = { url in
+        if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false, cid: cid)) }
+        if url.path.contains("/img/") { return (200, bytes) }
+        return (404, Data())
+      }
+      let renderer = BluemojiRenderer(session: Self.session())
+      let out = await renderer.enrich(
+        AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+      #expect(String(out.characters) == "hi :test1:")
+    }
+  }
+
+  @Test("path traversal DID or CID segments fail glyph fetch without network calls")
+  func pathTraversalSegmentsFailWithoutNetwork() async {
+    StubURLProtocol.handler = { _ in
+      Issue.record("Unsafe path segment reached the network")
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let badSegments = ["", ".", "..", "a/b", "a\\b", "a%2Fb", "a%2fb", "%2e%2e", "a b"]
+    for bad in badSegments {
+      let badDID = VerifiedItem(
+        did: bad, name: ":test1:", alt: nil, adultOnly: false,
+        png128CID: Self.cid, webp128CID: nil, animated128CID: nil)
+      #expect(await renderer.glyph(for: badDID) == nil)
+
+      let badCID = VerifiedItem(
+        did: Self.did, name: ":test1:", alt: nil, adultOnly: false,
+        png128CID: bad, webp128CID: nil, animated128CID: nil)
+      #expect(await renderer.glyph(for: badCID) == nil)
+    }
   }
 }
