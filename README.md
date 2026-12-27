@@ -39,6 +39,33 @@ func renderPost(
 
 The renderer looks up each emoji claim on the configured AppView (the service that indexes emoji records). The default host is `https://moji.blue`. When an item verifies and its image can be rendered, the renderer replaces the alias with an adaptive image glyph. Unresolved and filtered items keep their original text. Set `allowAdult` from your app’s content preference.
 
+## Discover and publish emoji with the development version
+
+The catalog uses public reads from [moji.blue](https://moji.blue). Search by alias or description, pass a repository identifier to narrow the results, or use an empty query for weekly trends. Continue with the returned cursor when present. Adult items are excluded by default.
+
+```swift
+let catalog = BluemojiCatalog()
+let results = try await catalog.search(query: "heart")
+if let item = results.items.first {
+  let prefix = "Hello "
+  let text = prefix + item.name
+  let facet = item.facet(byteStart: prefix.utf8.count)
+  // Publish text and facet together. Recompute offsets after editing.
+}
+```
+
+An item with a `stickerURL` also supports [standalone sticker embeds](https://github.com/aendra-rininsland/bluemoji/blob/main/rfcs/0003-stickers.md). Use `item.stickerEmbed` as the post's sole embed. Keep the alias in the text for readers without sticker support. For incoming records, call `try await catalog.sticker(from: embed)` before displaying any asset. Local Codable drafts retain the selected record and its media identifiers.
+
+```swift
+let item = try await catalog.upload(
+  client: client, did: did, name: "blue_dot", alt: "A blue dot",
+  imageData: imageData, sticker: true)
+```
+
+Uploading **publishes a public record** in the signed-in account's repository. Obtain consent to publish first. The account needs permission to upload PNG blobs and create `blue.moji.collection.item` records. An existing alias is never replaced. The writer accepts the ASCII subset of [RFC 0005](https://github.com/aendra-rininsland/bluemoji/blob/main/rfcs/0005-internationalised-aliases.md) and exports static, metadata-free PNGs at 128 pixels and optionally 512 pixels on the longest edge. The original stays on the device. The AppView may need time to index a new upload.
+
+Run `swift test` for fixtures, or `BLUEMOJI_LIVE=1 swift test` to include public AppView and image reads. Neither mode publishes data.
+
 ## Develop with Petrel 3
 
 The development version requires Xcode 27 or later, Swift 6.4 and Petrel 3.x starting at 3.1.0. Its [manifest](Package.swift) pins a [PetrelBluemoji revision](https://github.com/joshlacal/PetrelBluemoji/commit/ec8ed114ebb413bd9a1d41b2de35149076186582) with matching emoji types. Use a revision requirement for BluemojiKit while testing this version. Once PetrelBluemoji 0.2.0 is published, switch to a version requirement and verify clean resolution before tagging BluemojiKit.

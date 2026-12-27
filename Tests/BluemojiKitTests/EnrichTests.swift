@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import Petrel
+import Synchronization
 import Testing
 import UniformTypeIdentifiers
 @testable import BluemojiKit
@@ -63,6 +64,28 @@ struct EnrichTests {
       ])))])
   }
 
+  @Test("mismatched, overlapping and mid-character claims never perform a lookup")
+  func invalidRanges() async {
+    StubURLProtocol.handler = { _ in
+      Issue.record("Unsafe claim reached the network")
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let facet = Self.facet()
+    let tag = AppBskyRichtextFacet(
+      index: .init(byteStart: 2, byteEnd: 5),
+      features: [.appBskyRichtextFacetTag(.init(tag: "hi"))])
+    let mixed = AppBskyRichtextFacet(index: facet.index, features: facet.features + tag.features)
+    let samples = [
+      ("hi :other:", [facet]), ("😸:test1:", [facet]), ("hi :test1:", [facet, tag]),
+      ("hi :test1:", [mixed]), ("hi :test1:", [facet, facet]),
+    ]
+    for (text, facets) in samples {
+      let output = await renderer.enrich(AttributedString(text), text: text, facets: facets, allowAdult: false)
+      #expect(String(output.characters) == text)
+    }
+  }
+
   @Test("splices a glyph over the alias on success")
   func splices() async {
     StubURLProtocol.handler = { url in
@@ -87,6 +110,94 @@ struct EnrichTests {
     let out = await renderer.enrich(
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
     #expect(String(out.characters) == "hi :test1:")
+  }
+
+  @Test("a newly indexed upload can render on the next pass after a 404")
+  func indexingDelay() async {
+    let renderer = BluemojiRenderer(session: Self.session())
+    let text = "hi :test1:"
+    StubURLProtocol.handler = { _ in (404, Data()) }
+    let initial = await renderer.enrich(AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(initial.characters) == text)
+
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      return (200, Self.samplePNG())
+    }
+    let updated = await renderer.enrich(AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(updated.characters) == "hi \u{FFFC}")
+  }
+
+  @Test("expired verification rechecks labels before using an existing glyph")
+  func refreshedModeration() async {
+    let renderer = BluemojiRenderer(session: Self.session(), verificationLifetime: .zero)
+    let text = "hi :test1:"
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      return (200, Self.samplePNG())
+    }
+    let initial = await renderer.enrich(AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(initial.characters) == "hi \u{FFFC}")
+
+    let source = String(decoding: Self.getItemJSON(adult: false), as: UTF8.self)
+    for restriction in [#""adultOnly":true"#, #""labels":[{"val":"warn"}]"#] {
+      let restricted = source.replacingOccurrences(of: #""adultOnly":false"#, with: restriction)
+      StubURLProtocol.handler = { url in
+        #expect(url.path.contains("getItem"))
+        return (200, Data(restricted.utf8))
+      }
+      let updated = await renderer.enrich(AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+      #expect(String(updated.characters) == text)
+    }
+  }
+
+  @Test("removed items lose their glyph after verification expires")
+  func removedItem() async {
+    let renderer = BluemojiRenderer(session: Self.session(), verificationLifetime: .zero)
+    let text = "hi :test1:"
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      return (200, Self.samplePNG())
+    }
+    let first = await renderer.enrich(AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(first.characters) != text)
+    StubURLProtocol.handler = { _ in (404, Data()) }
+    let next = await renderer.enrich(AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(next.characters) == text)
+  }
+
+  @Test("a new description for the same image updates its accessibility label")
+  func refreshedDescriptions() async throws {
+    let renderer = BluemojiRenderer(session: Self.session(), verificationLifetime: .zero)
+    let source = String(decoding: Self.getItemJSON(adult: false), as: UTF8.self)
+    for alt in ["First description", "Updated description", "  "] {
+      let changed = source.replacingOccurrences(of: #""alt":"test1""#, with: #""alt":"\#(alt)""#)
+      StubURLProtocol.handler = { url in
+        if url.path.contains("getItem") { return (200, Data(changed.utf8)) }
+        return (200, Self.samplePNG())
+      }
+      let item = try #require(await renderer.verify(did: Self.did, name: ":test1:"))
+      #expect(item.alt == alt)
+      let glyph = try #require(await renderer.glyph(for: item))
+      #expect(glyph.contentDescription == (alt == "  " ? item.name : alt))
+    }
+  }
+
+  @Test("repeating a missing alias within one post performs only one lookup")
+  func repeatedMiss() async {
+    let calls = Mutex(0)
+    StubURLProtocol.handler = { _ in
+      calls.withLock { $0 += 1 }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let text = "hi :test1: :test1:"
+    let first = Self.facet()
+    let second = AppBskyRichtextFacet(index: .init(byteStart: 11, byteEnd: 18), features: first.features)
+    let output = await renderer.enrich(AttributedString(text), text: text, facets: [first, second], allowAdult: false)
+    #expect(String(output.characters) == text)
+    let count = calls.withLock { $0 }
+    #expect(count == 1)
   }
 
   @Test("a 404 keeps the alias text")

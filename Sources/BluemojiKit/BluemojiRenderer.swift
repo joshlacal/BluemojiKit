@@ -1,4 +1,5 @@
 import AdaptiveGlyphKit
+import CryptoKit
 import Foundation
 import Petrel
 import PetrelBluemoji
@@ -17,25 +18,34 @@ import PetrelBluemoji
 /// Every failure falls back to the `:alias:` text; nothing renders from a
 /// self-attested facet.
 public actor BluemojiRenderer {
-  /// Outcome of a verification attempt: `resolved` is authoritative (a record, or
-  /// a confirmed absence) and is cached; `transientFailure` (network/5xx/429) is
-  /// never cached so a later render retries.
-  private enum VerifyOutcome: Sendable {
-    case resolved(VerifiedItem?)
-    case transientFailure
+  private struct ItemKey: Hashable, Sendable {
+    let did: String
+    let name: String
+    let record: ComAtprotoRepoStrongRef?
+  }
+
+  /// Image bytes can stay unchanged while their accessible description changes.
+  private struct GlyphKey: Hashable {
+    let identifier: String
+    let description: String
   }
 
   private let configuration: BluemojiConfiguration
   private let session: URLSession
-
-  private var itemCache = BoundedCache<String, VerifiedItem?>(limit: 1024)   // "did\u{0}name"
-  private var glyphCache = BoundedCache<String, NSAdaptiveImageGlyph>(limit: 256)  // "did/cid"
-  private var itemTasks: [String: Task<VerifyOutcome, Never>] = [:]
-  private var glyphTasks: [String: Task<NSAdaptiveImageGlyph?, Never>] = [:]
+  private let catalog: BluemojiCatalog
+  private let itemCache: BluemojiReadCache<ItemKey, VerifiedItem>
+  private var glyphCache = BoundedCache<GlyphKey, NSAdaptiveImageGlyph>(limit: 256)
+  private var glyphTasks: [GlyphKey: Task<NSAdaptiveImageGlyph?, Never>] = [:]
 
   public init(configuration: BluemojiConfiguration = .default, session: URLSession = .shared) {
+    self.init(configuration: configuration, session: session, verificationLifetime: .seconds(30))
+  }
+
+  init(configuration: BluemojiConfiguration = .default, session: URLSession, verificationLifetime: Duration) {
     self.configuration = configuration
     self.session = session
+    self.catalog = BluemojiCatalog(configuration: configuration, session: session)
+    self.itemCache = BluemojiReadCache(limit: 1024, lifetime: verificationLifetime)
   }
 
   // MARK: Public
@@ -51,20 +61,32 @@ public actor BluemojiRenderer {
     facets: [AppBskyRichtextFacet],
     allowAdult: Bool
   ) async -> AttributedString {
-    let claims = BluemojiFacet.claims(in: facets)
-    guard !claims.isEmpty else { return base }
+    let claims = BluemojiFacet.claims(in: facets, allowAdult: allowAdult)
+    guard !claims.isEmpty, String(base.characters).utf8.elementsEqual(text.utf8) else { return base }
 
     struct Replacement { let charStart: Int; let charEnd: Int; let run: AttributedString }
     var replacements: [Replacement] = []
 
+    // The AppView may not have indexed a recent upload yet. Deduplicate misses
+    // within this post only, so the next render can retry.
+    var missing: Set<ItemKey> = []
     for claim in claims {
-      guard let item = await verify(did: claim.did, name: claim.name) else { continue }
+      let key = ItemKey(did: claim.did, name: claim.name, record: claim.record)
+      guard let cStart = Self.characterOffset(claim.byteStart, in: text),
+            let cEnd = Self.characterOffset(claim.byteEnd, in: text), cStart < cEnd,
+            text.utf8.dropFirst(claim.byteStart).prefix(claim.byteEnd - claim.byteStart)
+              .elementsEqual(claim.name.utf8),
+            facets.lazy.filter({ $0.index.byteStart < claim.byteEnd && $0.index.byteEnd > claim.byteStart })
+              .prefix(2).count == 1,
+            !missing.contains(key)
+      else { continue }
+      guard let item = await verify(key) else {
+        missing.insert(key)
+        continue
+      }
       if item.adultOnly && !allowAdult { continue }            // gate → keep :alias:
       guard let glyph = await glyph(for: item),
-            let run = AttributedString(adaptiveImageGlyph: glyph),
-            let cStart = Self.characterOffset(claim.byteStart, in: text),
-            let cEnd = Self.characterOffset(claim.byteEnd, in: text),
-            cStart < cEnd
+            let run = AttributedString(adaptiveImageGlyph: glyph)
       else { continue }
       replacements.append(Replacement(charStart: cStart, charEnd: cEnd, run: run))
     }
@@ -84,81 +106,62 @@ public actor BluemojiRenderer {
 
   // MARK: Verification
 
-  func verify(did: String, name: String) async -> VerifiedItem? {
-    let key = "\(did)\u{0}\(name)"
-    if let cached = itemCache.value(forKey: key) { return cached }  // authoritative hit
-
-    let outcome: VerifyOutcome
-    if let inflight = itemTasks[key] {
-      outcome = await inflight.value                               // de-dup concurrent callers
-    } else {
-      let task = Task<VerifyOutcome, Never> { await self.performVerify(did: did, name: name) }
-      itemTasks[key] = task
-      outcome = await task.value
-      itemTasks[key] = nil
-    }
-
-    switch outcome {
-    case let .resolved(item):
-      itemCache.set(item, forKey: key)                            // cache authoritative result
-      return item
-    case .transientFailure:
-      return nil                                                  // do NOT cache; retry later
-    }
+  func verify(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> VerifiedItem? {
+    await verify(ItemKey(did: did, name: name, record: record))
   }
 
-  private func performVerify(did: String, name: String) async -> VerifyOutcome {
-    var components = URLComponents(url: configuration.host, resolvingAgainstBaseURL: false)
-    components?.path = "/xrpc/blue.moji.collection.getItem"
-    components?.queryItems = [
-      URLQueryItem(name: "repo", value: did),
-      URLQueryItem(name: "name", value: name),
-    ]
-    guard let url = components?.url else { return .resolved(nil) }  // malformed → authoritative absent
-
-    do {
-      let (data, response) = try await session.data(from: url)
-      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-      switch status {
-      case 200:
-        return .resolved(Self.decodeItem(data))                   // decoded item, or nil if unusable
-      case 400, 404, 410:
-        return .resolved(nil)                                     // authoritative not-found
-      default:
-        return .transientFailure                                  // 5xx, 429, unexpected
-      }
-    } catch {
-      return .transientFailure                                    // offline / DNS / TLS / timeout
+  private func verify(_ key: ItemKey) async -> VerifiedItem? {
+    try? await itemCache.value(for: key) { [configuration, session] in
+      let url = try configuration.requestURL(BlueMojiCollectionGetItem.typeIdentifier, [
+        "repo": key.did,
+        "name": BluemojiCatalog.lookupName(key.name, key: key.record?.uri.recordKey),
+      ])
+      // The local HTTP cache must not outlive our verification of labels and identity.
+      let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+      let (data, response) = try await session.data(for: request)
+      guard (response as? HTTPURLResponse)?.statusCode == 200,
+            let item = Self.decodeItem(data, record: key.record), item.did == key.did, item.name == key.name
+      else { throw BluemojiError.unavailable }
+      return item
     }
   }
 
   /// Decode a `getItem` response body into a ``VerifiedItem``. Returns `nil` if the
   /// body is unusable or the record lacks a concrete `did` (unverifiable).
-  static func decodeItem(_ data: Data) -> VerifiedItem? {
+  static func decodeItem(_ data: Data, record: ComAtprotoRepoStrongRef? = nil) -> VerifiedItem? {
     guard let output = try? JSONDecoder().decode(BlueMojiCollectionGetItem.Output.self, from: data)
     else { return nil }
     let view = output.item
-    guard let did = view.did?.didString(), !did.isEmpty else { return nil }
-    var png: String?, webp: String?
+    guard view.allowsDisplay, let did = view.did?.didString(), output.uri.authority == did,
+          output.uri.collection == BlueMojiCollectionItem.typeIdentifier,
+          view.uri == nil || output.uri == view.uri,
+          record == nil || (output.uri == record?.uri && view.cid == record?.cid)
+    else { return nil }
+    var png: String?, webp: String?, animated: String?
     switch view.formats {
     case let .blueMojiCollectionItemFormatsV1(f):
       png = f.png_128?.ref?.cid.string; webp = f.webp_128?.ref?.cid.string
+      animated = f.gif_128?.ref?.cid.string ?? f.apng_128?.ref?.cid.string
     case let .blueMojiCollectionItemFormatsV0(f):
       png = f.png_128?.ref?.cid.string; webp = f.webp_128?.ref?.cid.string
+      animated = f.gif_128?.ref?.cid.string
     case .unexpected:
       break
     }
     return VerifiedItem(
       did: did, name: view.name, alt: view.alt,
       adultOnly: view.adultOnly ?? false,
-      png128CID: png, webp128CID: webp)
+      png128CID: png, webp128CID: webp, animated128CID: animated)
   }
 
   // MARK: Glyph
 
   func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
     guard let cid = item.inlineCID, !item.did.isEmpty else { return nil }
-    let key = "\(item.did)/\(cid)"
+    let alt = item.alt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let key = GlyphKey(identifier: "\(item.did)/\(cid)", description: alt.isEmpty ? item.name : alt)
     if let cached = glyphCache.value(forKey: key) { return cached }
 
     let glyph: NSAdaptiveImageGlyph?
@@ -174,16 +177,19 @@ public actor BluemojiRenderer {
     return glyph
   }
 
-  private func performGlyph(item: VerifiedItem, key: String) async -> NSAdaptiveImageGlyph? {
+  private func performGlyph(item: VerifiedItem, key: GlyphKey) async -> NSAdaptiveImageGlyph? {
     guard let cid = item.inlineCID else { return nil }
     let url = configuration.host
       .appendingPathComponent("img")
       .appendingPathComponent(item.did)
       .appendingPathComponent(cid)
-    guard let data = try? await session.data(from: url).0 else { return nil }
+    guard let data = try? await catalog.rasterData(url, sticker: false) else { return nil }
+    // NSAdaptiveImageGlyph also interns descriptions by identifier. Keep
+    // separate descriptions for the same blob without embedding alt text in IDs.
+    let version = Data(SHA256.hash(data: Data(key.description.utf8))).base64EncodedString()
     return AdaptiveImageGlyphForge.makeGlyph(
-      imageData: data, contentIdentifier: key,
-      accessibilityDescription: item.alt ?? item.name,
+      imageData: data, contentIdentifier: "\(key.identifier)/\(version)",
+      accessibilityDescription: key.description,
       maximumDimension: configuration.maximumDimension)
   }
 
@@ -191,7 +197,8 @@ public actor BluemojiRenderer {
 
   /// UTF-8 byte offset in `text` → character offset (for `AttributedString` indexing).
   static func characterOffset(_ byteOffset: Int, in text: String) -> Int? {
-    guard let u = text.utf8.index(text.utf8.startIndex, offsetBy: byteOffset, limitedBy: text.utf8.endIndex),
+    guard byteOffset >= 0,
+          let u = text.utf8.index(text.utf8.startIndex, offsetBy: byteOffset, limitedBy: text.utf8.endIndex),
           let c = u.samePosition(in: text) else { return nil }
     return text.distance(from: text.startIndex, to: c)
   }
