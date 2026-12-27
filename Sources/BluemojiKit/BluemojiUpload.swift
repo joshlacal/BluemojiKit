@@ -6,6 +6,19 @@ import PetrelBluemoji
 import UniformTypeIdentifiers
 
 extension BluemojiCatalog {
+  private static let maxUploadBytes = 32_000_000
+  private static let maxUploadEdge = 8192
+  private static let maxUploadPixels = 50_000_000
+  private static let maxAltCharacters = 1000
+  private static let maxAltUTF8Bytes = 3000
+  private static let allowedImageTypes: Set<String> = [
+    UTType.png.identifier,
+    UTType.jpeg.identifier,
+    UTType.heic.identifier,
+    UTType.webP.identifier,
+    UTType.gif.identifier,
+  ]
+
   /// Create a public collection record on the signed-in account's personal data
   /// server. The original file stays local. Only freshly rendered PNGs are sent.
   public func upload(
@@ -37,16 +50,24 @@ extension BluemojiCatalog {
     let alias = try Self.alias(name)
     let description = alt.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !description.isEmpty else { throw BluemojiError.missingAlt }
+    guard description.count <= Self.maxAltCharacters,
+          description.utf8.count <= Self.maxAltUTF8Bytes
+    else { throw BluemojiError.altTooLong }
     let key = try RecordKey(keyString: alias)
     let collection = try NSID(nsidString: BlueMojiCollectionItem.typeIdentifier)
-    guard imageData.count <= 32_000_000 else { throw BluemojiError.tooLarge }
-    guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else {
+    guard imageData.count <= Self.maxUploadBytes else { throw BluemojiError.tooLarge }
+    let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions as CFDictionary) else {
       throw BluemojiError.invalidImage
     }
+    try Self.validateImageSource(source)
 
-    // Check both renditions before any network calls.
-    let small = try Self.png(source, edge: 128, limit: 128_000)
-    let large = sticker ? try Self.png(source, edge: 512, limit: 512_000, fallbackEdges: [448, 384, 352]) : nil
+    // Decode once and check both renditions before any network calls.
+    let decoded = try Self.thumbnail(source, edge: sticker ? 512 : 128)
+    let small = try Self.png(from: decoded, edge: 128, limit: 128_000)
+    let large = sticker
+      ? try Self.png(from: decoded, edge: 512, limit: 512_000, fallbackEdges: [448, 384, 352])
+      : nil
     func send(_ data: Data) async throws -> Blob {
       try Task.checkCancellation()
       let blob = try await uploadBlob(data)
@@ -90,19 +111,46 @@ extension BluemojiCatalog {
     return value
   }
 
-  /// Downsample first to bound working memory. Redrawing onto a fresh sRGB
-  /// canvas respects orientation and transparency and drops all source metadata.
-  private static func png(
-    _ source: CGImageSource, edge: Int, limit: Int, fallbackEdges: [Int] = []
-  ) throws -> Data {
+  private static func validateImageSource(_ source: CGImageSource) throws {
+    guard let type = CGImageSourceGetType(source) as String?,
+          Self.allowedImageTypes.contains(type),
+          CGImageSourceGetCount(source) > 0
+    else { throw BluemojiError.invalidImage }
+    let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, options as CFDictionary) as? [CFString: Any],
+          let width = metadata[kCGImagePropertyPixelWidth] as? Int,
+          let height = metadata[kCGImagePropertyPixelHeight] as? Int,
+          width >= 1, height >= 1
+    else { throw BluemojiError.invalidImage }
+    guard width <= Self.maxUploadEdge, height <= Self.maxUploadEdge else {
+      throw BluemojiError.tooLarge
+    }
+    let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+    guard !overflow, pixels <= Self.maxUploadPixels else {
+      throw BluemojiError.tooLarge
+    }
+  }
+
+  /// Downsample first with caching disabled to bound working memory.
+  private static func thumbnail(_ source: CGImageSource, edge: Int) throws -> CGImage {
+    try Task.checkCancellation()
     let options: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
       kCGImageSourceCreateThumbnailWithTransform: true,
       kCGImageSourceThumbnailMaxPixelSize: edge,
+      kCGImageSourceShouldCache: false,
+      kCGImageSourceShouldCacheImmediately: false,
     ]
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
       throw BluemojiError.invalidImage
     }
+    return image
+  }
+
+  /// Redraw onto a fresh sRGB canvas to drop source metadata and fit the size budget.
+  private static func png(
+    from image: CGImage, edge: Int, limit: Int, fallbackEdges: [Int] = []
+  ) throws -> Data {
     // stickerFormats_v0 prefers 512 px but permits smaller renditions. Always
     // redraw from this upright thumbnail, never from an earlier reduction.
     // The final 352 px square needs just 495,616 raw RGBA bytes before encoding.

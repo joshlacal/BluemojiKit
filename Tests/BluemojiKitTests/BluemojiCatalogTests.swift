@@ -331,21 +331,78 @@ struct BluemojiCatalogTests {
     }
   }
 
-  @Test func validationBeforeNetwork() async {
-    await #expect(throws: BluemojiError.self) {
+  private static func pngHeader(width: UInt32, height: UInt32) -> Data {
+    var data = EnrichTests.samplePNG()
+    for (offset, value) in [(16, width), (20, height)] {
+      var big = value.bigEndian
+      withUnsafeBytes(of: &big) { data.replaceSubrange(offset..<(offset + 4), with: $0) }
+    }
+    var crc: UInt32 = 0xFFFF_FFFF
+    for byte in data[12..<29] {
+      crc ^= UInt32(byte)
+      for _ in 0..<8 {
+        crc = (crc & 1) == 0 ? (crc >> 1) : ((crc >> 1) ^ 0xEDB8_8320)
+      }
+    }
+    var checksum = (~crc).bigEndian
+    withUnsafeBytes(of: &checksum) { data.replaceSubrange(29..<33, with: $0) }
+    return data
+  }
+
+  private static func sampleTIFF() throws -> Data {
+    let ctx = try #require(CGContext(
+      data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.3, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+    let out = NSMutableData()
+    let dest = try #require(CGImageDestinationCreateWithData(out, UTType.tiff.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(dest, try #require(ctx.makeImage()), nil)
+    try #require(CGImageDestinationFinalize(dest))
+    return out as Data
+  }
+
+  @Test func validationBeforeNetwork() async throws {
+    let noUpload: @Sendable (Data) async throws -> Blob = { _ in
+      Issue.record("Unexpected upload")
+      throw BluemojiError.uploadFailed
+    }
+    let noCreate: @Sendable (ComAtprotoRepoCreateRecord.Input) async throws -> ComAtprotoRepoCreateRecord.Output = { _ in
+      Issue.record("Unexpected create")
+      throw BluemojiError.uploadFailed
+    }
+    await #expect(throws: BluemojiError.missingAlt) {
       try await catalog().publish(
         did: Self.did, name: "test1", alt: "  \n ", imageData: EnrichTests.samplePNG(), sticker: false,
-        uploadBlob: { _ in Issue.record("Unexpected upload"); throw BluemojiError.uploadFailed },
-        createRecord: { _ in Issue.record("Unexpected create"); throw BluemojiError.uploadFailed })
+        uploadBlob: noUpload, createRecord: noCreate)
+    }
+    for alt in [String(repeating: "a", count: 1001), String(repeating: "😀", count: 751)] {
+      await #expect(throws: BluemojiError.altTooLong) {
+        try await catalog().publish(
+          did: Self.did, name: "test1", alt: alt, imageData: EnrichTests.samplePNG(), sticker: false,
+          uploadBlob: noUpload, createRecord: noCreate)
+      }
     }
     for name in ["", "a:b", "ab--cd", ".bad", "bad-", String(repeating: "a", count: 65)] {
       #expect(throws: BluemojiError.self) { try BluemojiCatalog.alias(name) }
     }
-    await #expect(throws: BluemojiError.self) {
+    await #expect(throws: BluemojiError.invalidImage) {
       try await catalog().publish(
         did: Self.did, name: "test1", alt: "image", imageData: Data(), sticker: false,
-        uploadBlob: { _ in Issue.record("Unexpected upload"); throw BluemojiError.uploadFailed },
-        createRecord: { _ in Issue.record("Unexpected create"); throw BluemojiError.uploadFailed })
+        uploadBlob: noUpload, createRecord: noCreate)
+    }
+    for imageData in [Self.pngHeader(width: 8193, height: 1), Self.pngHeader(width: 8000, height: 8000)] {
+      await #expect(throws: BluemojiError.tooLarge) {
+        try await catalog().publish(
+          did: Self.did, name: "test1", alt: "image", imageData: imageData, sticker: true,
+          uploadBlob: noUpload, createRecord: noCreate)
+      }
+    }
+    let tiff = try Self.sampleTIFF()
+    await #expect(throws: BluemojiError.invalidImage) {
+      try await catalog().publish(
+        did: Self.did, name: "test1", alt: "image", imageData: tiff, sticker: false,
+        uploadBlob: noUpload, createRecord: noCreate)
     }
   }
 }

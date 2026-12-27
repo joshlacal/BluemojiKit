@@ -9,13 +9,14 @@ public struct BluemojiPage: Sendable {
 }
 
 public enum BluemojiError: Error, LocalizedError {
-  case unavailable, invalidName, missingAlt, invalidImage, tooLarge, uploadFailed, accountChanged
+  case unavailable, invalidName, missingAlt, altTooLong, invalidImage, tooLarge, uploadFailed, accountChanged
 
   public var errorDescription: String? {
     switch self {
     case .unavailable: "This Bluemoji isn’t available."
     case .invalidName: "Use 1–64 letters (a–z), numbers, dots, underscores or hyphens. Start and end with a letter or number. Don’t use two hyphens in positions 3 and 4."
     case .missingAlt: "Add a description of your image."
+    case .altTooLong: "Keep your description to 1,000 characters or fewer."
     case .invalidImage: "Choose a readable image."
     case .tooLarge: "This image is too large. Choose a smaller or simpler image."
     case .uploadFailed: "Couldn’t create this Bluemoji. Check your account permissions and try an unused name."
