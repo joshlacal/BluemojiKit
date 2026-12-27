@@ -21,6 +21,7 @@ jobs:
   build-site:
     name: Build DocC site
     runs-on: xcode-27
+    timeout-minutes: 45
     env:
       # Petrel 3 requires Swift 6.4.
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
@@ -45,9 +46,10 @@ jobs:
 
   deploy:
     name: Deploy to GitHub Pages
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build-site
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       pages: write
       id-token: write
