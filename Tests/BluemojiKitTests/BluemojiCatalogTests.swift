@@ -198,12 +198,36 @@ struct BluemojiCatalogTests {
     await #expect(throws: BluemojiError.self) { try await oversize.imageData(for: large, sticker: true) }
   }
 
+  private static func makePNG(
+    width: Int, height: Int, colorSpace: CGColorSpace, opaque: Bool
+  ) throws -> Data {
+    let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let context = try #require(CGContext(
+      data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+      space: colorSpace, bitmapInfo: format))
+    if opaque {
+      context.setFillColor(CGColor(colorSpace: colorSpace, components: [0.95, 0.2, 0.1, 1.0])!)
+      context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    } else {
+      context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+      context.setFillColor(CGColor(colorSpace: colorSpace, components: [0.1, 0.4, 0.95, 1.0])!)
+      context.fillEllipse(in: CGRect(x: 2, y: 2, width: max(1, width - 4), height: max(1, height - 4)))
+    }
+    let out = NSMutableData()
+    let dest = try #require(CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(dest, try #require(context.makeImage()), nil)
+    try #require(CGImageDestinationFinalize(dest))
+    return out as Data
+  }
+
   @Test(arguments: [true, false]) func upload(sticker: Bool) async throws {
+    let largeSource = try Self.makePNG(
+      width: 640, height: 640, colorSpace: try #require(CGColorSpace(name: CGColorSpace.sRGB)), opaque: false)
     var sizes: [Int] = []
     var sent = [Data]()
     let client = catalog(host: "upload.test")
     let item = try await client.publish(
-      did: Self.did, name: " :TEST1: ", alt: " Blue dot ", imageData: EnrichTests.samplePNG(), sticker: sticker,
+      did: Self.did, name: " :TEST1: ", alt: " Blue dot ", imageData: largeSource, sticker: sticker,
       uploadBlob: { data in
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
@@ -232,6 +256,149 @@ struct BluemojiCatalogTests {
     if sticker {
       let large = try await client.imageData(for: item, sticker: true)
       #expect(large == sent.last)
+    }
+  }
+
+  @Test func preservesSmallArtwork() async throws {
+    let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let smallIcon = try Self.makePNG(width: 48, height: 32, colorSpace: srgb, opaque: false)
+    var sent = [Data]()
+    let client = catalog(host: "small.test")
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Small icon", imageData: smallIcon, sticker: true,
+      uploadBlob: { data in
+        sent.append(data)
+        let cid = sent.count == 1 ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+      }, createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    try #require(sent.count == 2)
+    for data in sent {
+      let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+      let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      #expect(image.width == 48)
+      #expect(image.height == 32)
+    }
+
+    // A 128×128 source stays 128×128 for stickers instead of upscaling to 512×512.
+    var stickerSizes = [Int]()
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Blue dot", imageData: EnrichTests.samplePNG(), sticker: true,
+      uploadBlob: { data in
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        stickerSizes.append(image.width)
+        let cid = stickerSizes.count == 1 ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+      }, createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    #expect(stickerSizes == [128, 128])
+  }
+
+  @Test func stripsUnusedAlphaFromOpaqueImages() async throws {
+    let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let opaqueRGBA = try Self.makePNG(width: 64, height: 64, colorSpace: srgb, opaque: true)
+    var sentOpaque: Data?
+    let client = catalog(host: "opaque.test")
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Opaque square", imageData: opaqueRGBA, sticker: false,
+      uploadBlob: { data in
+        sentOpaque = data
+        return Blob(ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+      }, createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    let opaqueData = try #require(sentOpaque)
+    let opaqueSource = try #require(CGImageSourceCreateWithData(opaqueData as CFData, nil))
+    let opaqueProps = CGImageSourceCopyPropertiesAtIndex(opaqueSource, 0, nil) as? [CFString: Any]
+    let opaqueImage = try #require(CGImageSourceCreateImageAtIndex(opaqueSource, 0, nil))
+    #expect((opaqueProps?[kCGImagePropertyHasAlpha] as? Bool) != true)
+    #expect([CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(opaqueImage.alphaInfo))
+
+    var sentTransparent: Data?
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Transparent circle", imageData: EnrichTests.samplePNG(), sticker: false,
+      uploadBlob: { data in
+        sentTransparent = data
+        return Blob(ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+      }, createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    let transparentData = try #require(sentTransparent)
+    let transparentSource = try #require(CGImageSourceCreateWithData(transparentData as CFData, nil))
+    let transparentProps = CGImageSourceCopyPropertiesAtIndex(transparentSource, 0, nil) as? [CFString: Any]
+    #expect((transparentProps?[kCGImagePropertyHasAlpha] as? Bool) == true)
+  }
+
+  @Test func preservesDisplayP3ColorSpace() async throws {
+    let displayP3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+    let p3Data = try Self.makePNG(width: 64, height: 64, colorSpace: displayP3, opaque: true)
+    var sentP3: Data?
+    let client = catalog(host: "p3.test")
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Wide gamut", imageData: p3Data, sticker: false,
+      uploadBlob: { data in
+        sentP3 = data
+        return Blob(ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+      }, createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    let encodedP3 = try #require(sentP3)
+    let p3Source = try #require(CGImageSourceCreateWithData(encodedP3 as CFData, nil))
+    let p3Image = try #require(CGImageSourceCreateImageAtIndex(p3Source, 0, nil))
+    #expect(p3Image.colorSpace?.model == .rgb)
+    #expect(p3Image.colorSpace?.isWideGamutRGB == true)
+
+    let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let srgbData = try Self.makePNG(width: 64, height: 64, colorSpace: srgb, opaque: true)
+    var sentSRGB: Data?
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Standard gamut", imageData: srgbData, sticker: false,
+      uploadBlob: { data in
+        sentSRGB = data
+        return Blob(ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+      }, createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    let encodedSRGB = try #require(sentSRGB)
+    let srgbSource = try #require(CGImageSourceCreateWithData(encodedSRGB as CFData, nil))
+    let srgbImage = try #require(CGImageSourceCreateImageAtIndex(srgbSource, 0, nil))
+    #expect(srgbImage.colorSpace?.isWideGamutRGB != true)
+  }
+
+  @Test func adaptiveStepDownRespectsFloorAndThrowsTooLarge() throws {
+    let space = CGColorSpaceCreateDeviceRGB()
+    let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let canvas = try #require(CGContext(
+      data: nil, width: 128, height: 128, bitsPerComponent: 8,
+      bytesPerRow: 128 * 4, space: space, bitmapInfo: format))
+    let pixels = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
+    var seed: UInt32 = 99
+    for pixel in 0..<(128 * 128) {
+      seed = 1664525 &* seed &+ 1013904223
+      for channel in 0..<3 {
+        pixels[4 * pixel + channel] = UInt8(truncatingIfNeeded: seed >> (8 * (channel + 1)))
+      }
+      pixels[4 * pixel + 3] = 255
+    }
+    let raw = NSMutableData()
+    let encoder = try #require(CGImageDestinationCreateWithData(raw, UTType.png.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(encoder, try #require(canvas.makeImage()), nil)
+    try #require(CGImageDestinationFinalize(encoder))
+    let source = try #require(CGImageSourceCreateWithData(raw as CFData, nil))
+
+    // A tight 16 KB budget forces the 128×128 noisy image to step down while staying >= 32 px.
+    let adapted = try BluemojiCatalog.png(source, edge: 128, minimumEdge: 32, limit: 16_000)
+    #expect(adapted.count <= 16_000)
+    let adaptedSource = try #require(CGImageSourceCreateWithData(adapted as CFData, nil))
+    let adaptedImage = try #require(CGImageSourceCreateImageAtIndex(adaptedSource, 0, nil))
+    #expect((32..<128).contains(adaptedImage.width))
+
+    // An impossibly small budget still throws BluemojiError.tooLarge after hitting the floor.
+    #expect(throws: BluemojiError.tooLarge) {
+      _ = try BluemojiCatalog.png(source, edge: 128, minimumEdge: 32, limit: 512)
     }
   }
 

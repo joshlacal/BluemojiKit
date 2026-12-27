@@ -45,8 +45,8 @@ extension BluemojiCatalog {
     }
 
     // Check both renditions before any network calls.
-    let small = try Self.png(source, edge: 128, limit: 128_000)
-    let large = sticker ? try Self.png(source, edge: 512, limit: 512_000, fallbackEdges: [448, 384, 352]) : nil
+    let small = try Self.png(source, edge: 128, minimumEdge: 32, limit: 128_000)
+    let large = sticker ? try Self.png(source, edge: 512, minimumEdge: 64, limit: 512_000) : nil
     func send(_ data: Data) async throws -> Blob {
       try Task.checkCancellation()
       let blob = try await uploadBlob(data)
@@ -90,10 +90,11 @@ extension BluemojiCatalog {
     return value
   }
 
-  /// Downsample first to bound working memory. Redrawing onto a fresh sRGB
-  /// canvas respects orientation and transparency and drops all source metadata.
-  private static func png(
-    _ source: CGImageSource, edge: Int, limit: Int, fallbackEdges: [Int] = []
+  /// Downsample first to bound working memory. Redrawing onto a fresh canvas
+  /// respects orientation, transparency, and wide-gamut Display P3 color while
+  /// dropping all source metadata and avoiding upscaling smaller artwork.
+  static func png(
+    _ source: CGImageSource, edge: Int, minimumEdge: Int, limit: Int
   ) throws -> Data {
     let options: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -103,33 +104,95 @@ extension BluemojiCatalog {
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
       throw BluemojiError.invalidImage
     }
-    // stickerFormats_v0 prefers 512 px but permits smaller renditions. Always
-    // redraw from this upright thumbnail, never from an earlier reduction.
-    // The final 352 px square needs just 495,616 raw RGBA bytes before encoding.
-    for target in [edge] + fallbackEdges {
+    let longestEdge = max(image.width, image.height)
+    guard longestEdge > 0 else { throw BluemojiError.invalidImage }
+    // Always redraw from this upright thumbnail, never from an earlier
+    // reduction. Never upscale artwork smaller than edge or minimumEdge.
+    var target = min(edge, longestEdge)
+    let floor = min(target, minimumEdge)
+    while true {
       try Task.checkCancellation()
       let data = try renderPNG(image, edge: target)
       if data.count <= limit { return data }
+      if target <= floor { throw BluemojiError.tooLarge }
+      let stepped = Int((Double(target) * 0.85 / 8.0).rounded()) * 8
+      target = max(floor, min(target - 1, stepped))
     }
-    throw BluemojiError.tooLarge
   }
 
   private static func renderPNG(_ image: CGImage, edge: Int) throws -> Data {
-    let scale = Double(edge) / Double(max(image.width, image.height))
+    let scale = min(1.0, Double(edge) / Double(max(image.width, image.height)))
     let width = max(1, Int((Double(image.width) * scale).rounded()))
     let height = max(1, Int((Double(image.height) * scale).rounded()))
-    guard let color = CGColorSpace(name: CGColorSpace.sRGB),
-          let context = CGContext(
-            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-            space: color, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    let colorSpaceName = (image.colorSpace?.isWideGamutRGB == true)
+      ? CGColorSpace.displayP3
+      : CGColorSpace.sRGB
+    guard let color = CGColorSpace(name: colorSpaceName) ?? CGColorSpace(name: CGColorSpace.sRGB)
     else { throw BluemojiError.invalidImage }
-    context.interpolationQuality = .high
-    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+    let sourceIsOpaque: Bool = switch image.alphaInfo {
+    case .none, .noneSkipFirst, .noneSkipLast: true
+    default: false
+    }
+
+    let rendered: CGImage
+    if sourceIsOpaque {
+      guard let context = makeContext(
+        width: width, height: height, colorSpace: color, alphaInfo: .noneSkipLast)
+      else { throw BluemojiError.invalidImage }
+      context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+      guard let output = context.makeImage() else { throw BluemojiError.invalidImage }
+      rendered = output
+    } else {
+      guard let context = makeContext(
+        width: width, height: height, colorSpace: color, alphaInfo: .premultipliedLast)
+      else { throw BluemojiError.invalidImage }
+      context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+      guard let rgbaImage = context.makeImage() else { throw BluemojiError.invalidImage }
+      if isOpaqueBuffer(context),
+         let rgbContext = makeContext(
+           width: width, height: height, colorSpace: color, alphaInfo: .noneSkipLast)
+      {
+        rgbContext.draw(rgbaImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let rgbImage = rgbContext.makeImage() else { throw BluemojiError.invalidImage }
+        rendered = rgbImage
+      } else {
+        rendered = rgbaImage
+      }
+    }
+
     let buffer = NSMutableData()
-    guard let rendered = context.makeImage(), let destination = CGImageDestinationCreateWithData(
+    guard let destination = CGImageDestinationCreateWithData(
       buffer, UTType.png.identifier as CFString, 1, nil) else { throw BluemojiError.invalidImage }
     CGImageDestinationAddImage(destination, rendered, nil)
     guard CGImageDestinationFinalize(destination) else { throw BluemojiError.invalidImage }
     return buffer as Data
+  }
+
+  private static func makeContext(
+    width: Int, height: Int, colorSpace: CGColorSpace, alphaInfo: CGImageAlphaInfo
+  ) -> CGContext? {
+    let bitmapInfo = alphaInfo.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    guard let context = CGContext(
+      data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+      space: colorSpace, bitmapInfo: bitmapInfo)
+    else { return nil }
+    context.interpolationQuality = .high
+    return context
+  }
+
+  private static func isOpaqueBuffer(_ context: CGContext) -> Bool {
+    guard let data = context.data else { return false }
+    let bytes = data.assumingMemoryBound(to: UInt8.self)
+    let width = context.width
+    let height = context.height
+    let bytesPerRow = context.bytesPerRow
+    for y in 0..<height {
+      let row = y * bytesPerRow
+      for x in 0..<width {
+        if bytes[row + x * 4 + 3] != 255 { return false }
+      }
+    }
+    return true
   }
 }
