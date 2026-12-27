@@ -9,27 +9,107 @@ extension BluemojiCatalog {
   /// Create a public collection record on the signed-in account's personal data
   /// server. The original file stays local. Only freshly rendered PNGs are sent.
   public func upload(
-    client: ATProtoClient, did: String, name: String, alt: String, imageData: Data, sticker: Bool
+    client: ATProtoClient, did: String, name: String, alt: String, imageData: Data, sticker: Bool,
+    adultOnly: Bool = false
   ) async throws -> BluemojiItem {
     try await publish(
-      did: did, name: name, alt: alt, imageData: imageData, sticker: sticker,
+      did: did, name: name, alt: alt, imageData: imageData, sticker: sticker, adultOnly: adultOnly,
       uploadBlob: { data in
         guard try await client.getDid() == did else { throw BluemojiError.accountChanged }
-        let (code, result) = try await client.com.atproto.repo.uploadBlob(
-          data: data, mimeType: "image/png", stripMetadata: false)
-        guard (200..<300).contains(code), let result else { throw BluemojiError.uploadFailed }
+        let response: (responseCode: Int, data: ComAtprotoRepoUploadBlob.Output?)
+        do {
+          response = try await client.com.atproto.repo.uploadBlob(
+            data: data, mimeType: "image/png", stripMetadata: false)
+        } catch {
+          throw Self.uploadError(from: error, isCreateRecord: false)
+        }
+        guard (200..<300).contains(response.responseCode) else {
+          throw Self.uploadError(statusCode: response.responseCode, isCreateRecord: false)
+        }
+        guard let result = response.data else { throw BluemojiError.uploadFailed }
         return result.blob
       },
       createRecord: { input in
         guard try await client.getDid() == did else { throw BluemojiError.accountChanged }
-        let (code, result) = try await client.com.atproto.repo.createRecord(input: input)
-        guard (200..<300).contains(code), let result else { throw BluemojiError.uploadFailed }
+        let response: (responseCode: Int, data: ComAtprotoRepoCreateRecord.Output?)
+        do {
+          response = try await client.com.atproto.repo.createRecord(input: input)
+        } catch {
+          throw Self.uploadError(from: error, isCreateRecord: true)
+        }
+        guard (200..<300).contains(response.responseCode) else {
+          throw Self.uploadError(statusCode: response.responseCode, isCreateRecord: true)
+        }
+        guard let result = response.data else { throw BluemojiError.uploadFailed }
         return result
       })
   }
 
+  static func uploadError(
+    statusCode: Int, reason: String? = nil, isCreateRecord: Bool = false
+  ) -> BluemojiError {
+    let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanReason = trimmed?.isEmpty == false ? trimmed : nil
+    switch statusCode {
+    case 401, 403:
+      return .unauthorized
+    case 409:
+      return .duplicateName
+    case 429:
+      return .rateLimited
+    case 400 where isCreateRecord && isDuplicateRecordReason(cleanReason):
+      return .duplicateName
+    default:
+      return .serverError(statusCode: statusCode, reason: cleanReason)
+    }
+  }
+
+  static func uploadError(from error: any Error, isCreateRecord: Bool) -> any Error {
+    if let xrpcError = error as? ATProtoXRPCError {
+      let reason: String?
+      if xrpcError.error == "HTTP \(xrpcError.statusCode)" {
+        reason = xrpcError.message
+      } else {
+        reason = xrpcError.errorDescription
+      }
+      return uploadError(statusCode: xrpcError.statusCode, reason: reason, isCreateRecord: isCreateRecord)
+    }
+    if let recordError = error as? ATProtoError<ComAtprotoRepoCreateRecord.Error> {
+      return uploadError(
+        statusCode: recordError.statusCode, reason: recordError.errorDescription,
+        isCreateRecord: isCreateRecord)
+    }
+    if error is XRPCResponseDecodingError {
+      return BluemojiError.uploadFailed
+    }
+    if let networkError = error as? NetworkError {
+      switch networkError {
+      case .unauthorized, .authenticationRequired, .authenticationFailed, .expiredToken:
+        return BluemojiError.unauthorized
+      case let .responseError(statusCode):
+        return uploadError(statusCode: statusCode, isCreateRecord: isCreateRecord)
+      case let .serverError(code, message):
+        return uploadError(statusCode: code, reason: message, isCreateRecord: isCreateRecord)
+      default:
+        return error
+      }
+    }
+    return error
+  }
+
+  private static func isDuplicateRecordReason(_ reason: String?) -> Bool {
+    guard let lower = reason?.lowercased() else { return false }
+    return lower.contains("already exists")
+      || lower.contains("duplicate")
+      || lower.contains("record exists")
+      || lower.contains("rkey exists")
+      || lower.contains("key exists")
+      || lower.contains("conflict")
+  }
+
   func publish(
     did: String, name: String, alt: String, imageData: Data, sticker: Bool,
+    adultOnly: Bool = false,
     uploadBlob: (Data) async throws -> Blob,
     createRecord: (ComAtprotoRepoCreateRecord.Input) async throws -> ComAtprotoRepoCreateRecord.Output
   ) async throws -> BluemojiItem {
@@ -62,14 +142,16 @@ extension BluemojiCatalog {
     let record = BlueMojiCollectionItem(
       name: ":\(alias):", alt: description, createdAt: ATProtocolDate(date: Date()),
       formats: .blueMojiCollectionItemFormatsV1(inline),
-      stickerFormats: full.map { .blueMojiCollectionItemStickerFormatsV0($0) })
+      stickerFormats: full.map { .blueMojiCollectionItemStickerFormatsV0($0) },
+      adultOnly: adultOnly)
     try Task.checkCancellation()
     let output = try await createRecord(.init(
       repo: .did(owner), collection: collection, rkey: key, record: .record(record)))
     let view = BlueMojiCollectionItem.ItemView(
       uri: output.uri, cid: output.cid, did: owner, name: record.name, alt: description,
       formats: .blueMojiCollectionItemFormatsV1(inline),
-      stickerFormats: full.map { .blueMojiCollectionItemStickerFormatsV0($0) })
+      stickerFormats: full.map { .blueMojiCollectionItemStickerFormatsV0($0) },
+      adultOnly: adultOnly)
     guard output.uri.recordKey == alias, let item = BluemojiItem(view, host: configuration.host)
     else { throw BluemojiError.uploadFailed }
     await seedUpload(item, inline: small, sticker: large)

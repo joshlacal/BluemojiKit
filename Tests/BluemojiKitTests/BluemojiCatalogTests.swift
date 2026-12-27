@@ -198,12 +198,14 @@ struct BluemojiCatalogTests {
     await #expect(throws: BluemojiError.self) { try await oversize.imageData(for: large, sticker: true) }
   }
 
-  @Test(arguments: [true, false]) func upload(sticker: Bool) async throws {
+  @Test(arguments: [true, false], [false, true])
+  func upload(sticker: Bool, adultOnly: Bool) async throws {
     var sizes: [Int] = []
     var sent = [Data]()
     let client = catalog(host: "upload.test")
     let item = try await client.publish(
-      did: Self.did, name: " :TEST1: ", alt: " Blue dot ", imageData: EnrichTests.samplePNG(), sticker: sticker,
+      did: Self.did, name: " :TEST1: ", alt: " Blue dot ", imageData: EnrichTests.samplePNG(),
+      sticker: sticker, adultOnly: adultOnly,
       uploadBlob: { data in
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
@@ -218,6 +220,7 @@ struct BluemojiCatalogTests {
         let record = try input.record.decode(as: BlueMojiCollectionItem.self)
         #expect(record.name == ":test1:")
         #expect(record.alt == "Blue dot")
+        #expect(record.adultOnly == adultOnly)
         #expect((record.stickerFormats != nil) == sticker)
         let wire = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
         #expect(wire.contains("blue.moji.collection.item#formats_v1"))
@@ -226,13 +229,86 @@ struct BluemojiCatalogTests {
       })
     #expect(sizes == (sticker ? [128, 512] : [128]))
     #expect((item.stickerEmbed != nil) == sticker)
+    #expect(item.adultOnly == adultOnly)
     #expect(item.uri == Self.uri)
+    let facet = item.facet(byteStart: 0)
+    let facetWire = String(decoding: try JSONEncoder().encode(facet), as: UTF8.self)
+    #expect(facetWire.contains("\"adultOnly\":\(adultOnly)"))
+    #expect(BluemojiFacet.claims(in: [facet], allowAdult: false).isEmpty == adultOnly)
+    #expect(BluemojiFacet.claims(in: [facet], allowAdult: true).count == 1)
     let inline = try await client.imageData(for: item)
     #expect(inline == sent.first)
     if sticker {
       let large = try await client.imageData(for: item, sticker: true)
       #expect(large == sent.last)
     }
+  }
+
+  @Test func uploadErrorMappingAndDescriptions() throws {
+    #expect(BluemojiCatalog.uploadError(statusCode: 401) == .unauthorized)
+    #expect(BluemojiCatalog.uploadError(statusCode: 403) == .unauthorized)
+    #expect(BluemojiCatalog.uploadError(statusCode: 409) == .duplicateName)
+    #expect(BluemojiCatalog.uploadError(statusCode: 429) == .rateLimited)
+    #expect(
+      BluemojiCatalog.uploadError(
+        statusCode: 400, reason: "InvalidRequest: Record already exists", isCreateRecord: true)
+        == .duplicateName)
+    #expect(
+      BluemojiCatalog.uploadError(
+        statusCode: 400, reason: "DuplicateRecord", isCreateRecord: true)
+        == .duplicateName)
+    #expect(
+      BluemojiCatalog.uploadError(
+        statusCode: 400, reason: "InvalidRequest: Record already exists", isCreateRecord: false)
+        == .serverError(statusCode: 400, reason: "InvalidRequest: Record already exists"))
+    #expect(
+      BluemojiCatalog.uploadError(
+        statusCode: 400, reason: "InvalidSwap", isCreateRecord: true)
+        == .serverError(statusCode: 400, reason: "InvalidSwap"))
+    #expect(
+      BluemojiCatalog.uploadError(statusCode: 503, reason: "  Upstream down  ")
+        == .serverError(statusCode: 503, reason: "Upstream down"))
+    #expect(
+      BluemojiCatalog.uploadError(statusCode: 500, reason: "   ")
+        == .serverError(statusCode: 500, reason: nil))
+
+    let duplicateXRPC = ATProtoXRPCError(
+      error: "InvalidRequest", message: "Record already exists", statusCode: 400)
+    #expect(
+      BluemojiCatalog.uploadError(from: duplicateXRPC, isCreateRecord: true) as? BluemojiError
+        == .duplicateName)
+    let emptyServerXRPC = ATProtoXRPCError(error: "HTTP 502", message: nil, statusCode: 502)
+    #expect(
+      BluemojiCatalog.uploadError(from: emptyServerXRPC, isCreateRecord: false) as? BluemojiError
+        == .serverError(statusCode: 502, reason: nil))
+    let swapError = ATProtoError<ComAtprotoRepoCreateRecord.Error>(
+      error: .invalidSwap, message: "commit mismatch", statusCode: 400)
+    #expect(
+      BluemojiCatalog.uploadError(from: swapError, isCreateRecord: true) as? BluemojiError
+        == .serverError(statusCode: 400, reason: "InvalidSwap: commit mismatch"))
+    let decodeError = XRPCResponseDecodingError(
+      endpoint: "com.atproto.repo.uploadBlob", statusCode: 200, underlying: URLError(.cannotDecodeRawData))
+    #expect(
+      BluemojiCatalog.uploadError(from: decodeError, isCreateRecord: false) as? BluemojiError
+        == .uploadFailed)
+    #expect(
+      BluemojiCatalog.uploadError(from: NetworkError.expiredToken, isCreateRecord: false) as? BluemojiError
+        == .unauthorized)
+    #expect(
+      BluemojiCatalog.uploadError(from: NetworkError.responseError(statusCode: 429), isCreateRecord: true)
+        as? BluemojiError == .rateLimited)
+    #expect(
+      BluemojiCatalog.uploadError(from: CancellationError(), isCreateRecord: false) is CancellationError)
+
+    #expect(BluemojiError.unauthorized.errorDescription?.isEmpty == false)
+    #expect(BluemojiError.duplicateName.errorDescription?.isEmpty == false)
+    #expect(BluemojiError.rateLimited.errorDescription?.isEmpty == false)
+    let detailed = try #require(BluemojiError.serverError(statusCode: 503, reason: "Maintenance").errorDescription)
+    #expect(detailed.contains("503"))
+    #expect(detailed.contains("Maintenance"))
+    let bare = try #require(BluemojiError.serverError(statusCode: 500, reason: nil).errorDescription)
+    #expect(bare.contains("500"))
+    #expect(!bare.contains(":"))
   }
 
   @Test func detailedPhoto() async throws {

@@ -8,8 +8,10 @@ public struct BluemojiPage: Sendable {
   public let cursor: String?
 }
 
-public enum BluemojiError: Error, LocalizedError {
+public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
   case unavailable, invalidName, missingAlt, invalidImage, tooLarge, uploadFailed, accountChanged
+  case unauthorized, duplicateName, rateLimited
+  case serverError(statusCode: Int, reason: String?)
 
   public var errorDescription: String? {
     switch self {
@@ -20,6 +22,15 @@ public enum BluemojiError: Error, LocalizedError {
     case .tooLarge: "This image is too large. Choose a smaller or simpler image."
     case .uploadFailed: "Couldn’t create this Bluemoji. Check your account permissions and try an unused name."
     case .accountChanged: "Your active account has changed. Try again."
+    case .unauthorized: "Your account doesn’t have permission to create this Bluemoji. Sign in again or check your account permissions."
+    case .duplicateName: "You already have a Bluemoji with this name. Choose a different name."
+    case .rateLimited: "Too many upload requests. Wait a moment and try again."
+    case let .serverError(statusCode, reason):
+      if let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+        "Couldn’t create this Bluemoji (HTTP \(statusCode): \(reason))."
+      } else {
+        "Couldn’t create this Bluemoji (HTTP \(statusCode))."
+      }
     }
   }
 }
