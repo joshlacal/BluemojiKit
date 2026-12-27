@@ -114,13 +114,10 @@ public actor BluemojiRenderer {
 
   private func verify(_ key: ItemKey) async -> VerifiedItem? {
     try? await itemCache.value(for: key) { [configuration, session] in
-      var components = URLComponents(url: configuration.host, resolvingAgainstBaseURL: false)
-      components?.path = "/xrpc/blue.moji.collection.getItem"
-      components?.queryItems = [
-        URLQueryItem(name: "repo", value: key.did),
-        URLQueryItem(name: "name", value: BluemojiCatalog.lookupName(key.name, key: key.record?.uri.recordKey)),
-      ]
-      guard let url = components?.url else { throw BluemojiError.unavailable }
+      let url = try configuration.requestURL(BlueMojiCollectionGetItem.typeIdentifier, [
+        "repo": key.did,
+        "name": BluemojiCatalog.lookupName(key.name, key: key.record?.uri.recordKey),
+      ])
       // The local HTTP cache must not outlive our verification of labels and identity.
       let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
       let (data, response) = try await session.data(for: request)

@@ -36,11 +36,15 @@ struct BluemojiCatalogTests {
     """
 
   static func response(_ url: URL) -> (Int, Data) {
-    let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    // The AppView decodes a literal plus as a space before percent-decoding.
+    var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    let encoded = components?.percentEncodedQuery
+    components?.percentEncodedQuery = encoded?.replacingOccurrences(of: "+", with: "%20")
+    let params = components?.queryItems ?? []
     func query(_ key: String) -> String? { params.first { $0.name == key }?.value }
     switch url.lastPathComponent {
     case "blue.moji.collection.searchItems":
-      guard query("q") == "a&b", query("cursor") == "n+2=" else { break }
+      guard query("q") == "a+b&c %2B", query("cursor") == "n+2=" else { break }
       let adult = fixture.replacingOccurrences(of: "false", with: "true")
         .replacingOccurrences(of: "test1", with: "sensitive")
       let other = fixture.replacingOccurrences(of: did, with: "did:plc:4prkargawaafljpw576fztej")
@@ -50,9 +54,13 @@ struct BluemojiCatalogTests {
       let historical = fixture.replacingOccurrences(of: "formats_v1", with: "formats_v0")
       return (200, Data("{\"items\":[\(adult),\(historical),\(fixture)],\"cursor\":\"after\"}".utf8))
     case "blue.moji.collection.listCollection":
-      guard query("repo") == did, query("reverse") == "true" else { break }
+      guard query("repo") == did, query("reverse") == "true", query("cursor") == "n+2=" else { break }
       return (200, Data("{\"items\":[\(fixture)]}".utf8))
     case "blue.moji.collection.getItem":
+      if query("name") == ":é+b:", query("repo") == did {
+        let item = fixture.replacingOccurrences(of: ":test1:", with: ":é+b:")
+        return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8))
+      }
       if query("name") == ":café:", query("repo") == did {
         let international = fixture.replacingOccurrences(of: "/test1", with: "/xn--caf-dma")
           .replacingOccurrences(of: ":test1:", with: ":café:")
@@ -85,14 +93,14 @@ struct BluemojiCatalogTests {
   }
 
   @Test func discovery() async throws {
-    let page = try await catalog().search(query: "a&b", cursor: "n+2=")
+    let page = try await catalog().search(query: "a+b&c %2B", cursor: "n+2=")
     #expect(page.items.map(\.name) == [":test1:"])
     #expect(page.cursor == "after")
-    let all = try await catalog().search(query: "a&b", cursor: "n+2=", allowAdult: true)
+    let all = try await catalog().search(query: "a+b&c %2B", cursor: "n+2=", allowAdult: true)
     #expect(all.items.count == 2)
-    let scoped = try await catalog().search(query: "a&b", repo: Self.did, cursor: "n+2=")
+    let scoped = try await catalog().search(query: "a+b&c %2B", repo: Self.did, cursor: "n+2=")
     #expect(scoped.items.map(\.did) == [Self.did])
-    let own = try await catalog().collection(repo: Self.did)
+    let own = try await catalog().collection(repo: Self.did, cursor: "n+2=")
     #expect(own.items == page.items)
     let trending = try await catalog().search(query: "")
     #expect(trending.items == own.items)
@@ -117,6 +125,14 @@ struct BluemojiCatalogTests {
     #expect(claim.record?.uri.recordKey == "nagi_legacy")
     #expect(claim.byteEnd == 9)
     #expect(BluemojiRenderer.decodeItem(EnrichTests.getItemJSON(adult: false), record: claim.record) == nil)
+  }
+
+  @Test func plusInAliasSurvivesAppViewDecoding() async throws {
+    let client = catalog()
+    let item = try await client.item(did: Self.did, name: ":é+b:")
+    let renderer = BluemojiRenderer(session: client.session)
+    let verified = await renderer.verify(did: Self.did, name: item.name)
+    #expect(verified?.name == item.name)
   }
 
   @Test func internationalReferencesRoundTrip() async throws {

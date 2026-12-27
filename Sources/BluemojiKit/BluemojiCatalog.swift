@@ -231,8 +231,7 @@ public struct BluemojiCatalog: Sendable {
   }
 
   private func read<T: Decodable>(_ method: String, _ params: [String: String?]) async throws -> T {
-    let url = configuration.host.appending(path: "xrpc").appending(component: method)
-      .appending(queryItems: params.compactMapValues { $0 }.map { URLQueryItem(name: $0.key, value: $0.value) })
+    let url = try configuration.requestURL(method, params)
     let data = try await download(url, maximumBytes: 2_000_000)
     return try JSONDecoder().decode(T.self, from: data)
   }
