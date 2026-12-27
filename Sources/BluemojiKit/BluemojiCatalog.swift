@@ -110,6 +110,9 @@ public struct BluemojiCatalog: Sendable {
         for (index, row) in batch.enumerated() {
           let ref = row.emoji
           guard allowAdult || ref.adultOnly != true,
+                ref.extraFields["adultOnly"] == nil,
+                ref.extraFields["labels"] == nil,
+                (ref.labels ?? []).activeLabelValues.isEmpty,
                 ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
                 let key = ref.uri.recordKey else { continue }
           group.addTask {

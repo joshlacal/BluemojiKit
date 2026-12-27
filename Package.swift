@@ -10,7 +10,7 @@ let package = Package(
     // Use the tested Petrel 3 overlay until its 0.2.0 release. Replace the
     // revision with a version requirement before tagging BluemojiKit.
     .package(url: "https://github.com/joshlacal/PetrelBluemoji.git",
-      revision: "ec8ed114ebb413bd9a1d41b2de35149076186582"),
+      revision: "9b7d0056afffdb617ebf504b6416ca2c1c8bb687"),
     .package(url: "https://github.com/joshlacal/AdaptiveGlyphKit.git", from: "0.1.0"),
   ],
   targets: [
