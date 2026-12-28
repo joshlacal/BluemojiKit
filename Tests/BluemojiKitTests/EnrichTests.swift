@@ -338,19 +338,38 @@ struct EnrichTests {
     #expect(String(out.characters) == "hi :test1:")
   }
 
-  @Test("a newly indexed upload can render on the next pass after a 404")
-  func indexingDelay() async {
-    let renderer = BluemojiRenderer(session: Self.session())
+  @Test("a newly indexed upload renders after negative cache expires following a 404")
+  func indexingDelay() async throws {
+    let calls = Mutex(0)
+    let renderer = BluemojiRenderer(
+      session: Self.session(), verificationLifetime: .seconds(30),
+      failureLifetime: .milliseconds(60))
     let text = "hi :test1:"
-    StubURLProtocol.handler = { _ in (404, Data()) }
+    StubURLProtocol.handler = { _ in
+      calls.withLock { $0 += 1 }
+      return (404, Data())
+    }
     let initial = await renderer.enrich(
       AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
     #expect(String(initial.characters) == text)
+    #expect(calls.withLock { $0 } == 1)
 
     StubURLProtocol.handler = { url in
+      calls.withLock { $0 += 1 }
       if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
       return (200, Self.samplePNG())
     }
+    let suppressed = await renderer.enrich(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(suppressed.characters) == text)
+    #expect(calls.withLock { $0 } == 1)
+
+    let cached = renderer.enrichCached(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(cached.isComplete)
+    #expect(String(cached.attributedString.characters) == text)
+
+    try await Task.sleep(for: .milliseconds(90))
     let updated = await renderer.enrich(
       AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
     #expect(String(updated.characters) == "hi \u{FFFC}")
@@ -442,6 +461,105 @@ struct EnrichTests {
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
     #expect(String(out.characters) == "hi :test1:")
   }
+
+  @Test("permanent /img/ failures are negatively cached across renders")
+  func permanentImageFailuresAreCached() async {
+    let corrupt = Data("not a valid image".utf8)
+    let corruptCID = Self.rawSHA256CID(for: corrupt)
+    let cases: [(status: Int, body: Data, cid: String)] = [
+      (404, Data(), Self.cid),
+      (410, Data(), Self.cid),
+      (200, corrupt, corruptCID),
+    ]
+    for testCase in cases {
+      let imgCalls = Mutex(0)
+      StubURLProtocol.handler = { url in
+        if url.path.contains("getItem") {
+          return (200, Self.getItemJSON(adult: false, cid: testCase.cid))
+        }
+        if url.path.contains("/img/") {
+          imgCalls.withLock { $0 += 1 }
+          return (testCase.status, testCase.body)
+        }
+        return (404, Data())
+      }
+      let renderer = BluemojiRenderer(session: Self.session())
+      let text = "hi :test1:"
+      let first = await renderer.enrich(
+        AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+      #expect(String(first.characters) == text)
+      #expect(imgCalls.withLock { $0 } == 1)
+
+      let second = await renderer.enrich(
+        AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+      #expect(String(second.characters) == text)
+      #expect(imgCalls.withLock { $0 } == 1)
+
+      let cached = renderer.enrichCached(
+        AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+      #expect(cached.isComplete)
+      #expect(String(cached.attributedString.characters) == text)
+    }
+  }
+
+  @Test("transient 500 on /img/ is not cached and retries on the next render")
+  func transientImageFailureRetries() async {
+    let imgCalls = Mutex(0)
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      if url.path.contains("/img/") {
+        let attempt = imgCalls.withLock { count -> Int in
+          count += 1
+          return count
+        }
+        return attempt == 1 ? (500, Data()) : (200, Self.samplePNG())
+      }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let text = "hi :test1:"
+    let first = await renderer.enrich(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(first.characters) == text)
+    #expect(imgCalls.withLock { $0 } == 1)
+
+    let cached = renderer.enrichCached(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(!cached.isComplete)
+
+    let second = await renderer.enrich(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(second.characters) == "hi \u{FFFC}")
+    #expect(imgCalls.withLock { $0 } == 2)
+  }
+
+  @Test("transient 500 on getItem is not cached and retries on the next render")
+  func transientVerifyFailureRetries() async {
+    let verifyCalls = Mutex(0)
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") {
+        let attempt = verifyCalls.withLock { count -> Int in
+          count += 1
+          return count
+        }
+        return attempt == 1 ? (500, Data()) : (200, Self.getItemJSON(adult: false))
+      }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let text = "hi :test1:"
+    let first = await renderer.enrich(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(first.characters) == text)
+    #expect(verifyCalls.withLock { $0 } == 1)
+
+    let second = await renderer.enrich(
+      AttributedString(text), text: text, facets: [Self.facet()], allowAdult: false)
+    #expect(String(second.characters) == "hi \u{FFFC}")
+    #expect(verifyCalls.withLock { $0 } == 2)
+  }
+
   static func getItemJSON(name: String, recordKey: String, adult: Bool) -> Data {
     """
     {"uri":"at://\(did)/blue.moji.collection.item/\(recordKey)","item":{"$type":"blue.moji.collection.item#itemView","uri":"at://\(did)/blue.moji.collection.item/\(recordKey)","cid":"bafyreigcbejsa3332dexqnqg5t5nx5d46g57u2nndfotuiwjsq3hvsmkfa","did":"\(did)","name":"\(name)","alt":"\(recordKey)","createdAt":"2026-07-08T19:13:10.369Z","formats":{"$type":"blue.moji.collection.item#formats_v1","png_128":{"ref":{"$link":"\(cid)"},"size":21278,"$type":"blob","mimeType":"image/png"}},"adultOnly":\(adult)}}

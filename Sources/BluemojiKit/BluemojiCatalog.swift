@@ -38,6 +38,16 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
       }
     }
   }
+
+  static func isPermanentReadFailure(_ error: Error) -> Bool {
+    guard let error = error as? BluemojiError else { return false }
+    switch error {
+    case .unavailable, .invalidImage, .tooLarge:
+      return true
+    default:
+      return false
+    }
+  }
 }
 
 /// Public, unauthenticated AppView reads. Writes go directly to the account's PDS.
@@ -61,8 +71,21 @@ public struct BluemojiCatalog: Sendable {
 
   private struct Caches: Sendable {
     static let shared = Caches()
-    let records = BluemojiReadCache<Lookup, BluemojiItem>(limit: 128, lifetime: .seconds(30))
-    let assets = BluemojiReadCache<URL, Data>(limit: 24, lifetime: .seconds(120))
+    let records: BluemojiReadCache<Lookup, BluemojiItem>
+    let assets: BluemojiReadCache<URL, Data>
+
+    init(failureLifetime: Duration = .seconds(15)) {
+      self.records = BluemojiReadCache(
+        limit: 128,
+        lifetime: .seconds(30),
+        failureLifetime: failureLifetime,
+        shouldCacheError: { BluemojiError.isPermanentReadFailure($0) })
+      self.assets = BluemojiReadCache(
+        limit: 24,
+        lifetime: .seconds(120),
+        failureLifetime: failureLifetime,
+        shouldCacheError: { BluemojiError.isPermanentReadFailure($0) })
+    }
   }
 
   private let caches: Caches
@@ -71,9 +94,19 @@ public struct BluemojiCatalog: Sendable {
     configuration: BluemojiConfiguration = .default,
     session: URLSession = BluemojiTransport.defaultSession
   ) {
+    self.init(configuration: configuration, session: session, failureLifetime: .seconds(15))
+  }
+
+  init(
+    configuration: BluemojiConfiguration = .default,
+    session: URLSession,
+    failureLifetime: Duration
+  ) {
     self.configuration = configuration
     self.session = session
-    self.caches = session === BluemojiTransport.defaultSession ? .shared : Caches()
+    self.caches =
+      session === BluemojiTransport.defaultSession
+      ? .shared : Caches(failureLifetime: failureLifetime)
   }
 
   /// An empty query browses the requested account, or weekly trending items.

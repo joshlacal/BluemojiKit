@@ -50,24 +50,36 @@ public actor BluemojiRenderer {
   let session: URLSession
   private let catalog: BluemojiCatalog
   private let itemCache: BluemojiReadCache<ItemKey, VerifiedItem>
-  private let glyphCache = BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>(limit: 256)
+  private let glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>
 
   public init(
     configuration: BluemojiConfiguration = .default,
     session: URLSession = BluemojiTransport.defaultSession
   ) {
-    self.init(configuration: configuration, session: session, verificationLifetime: .seconds(30))
+    self.init(
+      configuration: configuration, session: session,
+      verificationLifetime: .seconds(30), failureLifetime: .seconds(15))
   }
 
   init(
     configuration: BluemojiConfiguration = .default,
     session: URLSession,
-    verificationLifetime: Duration
+    verificationLifetime: Duration,
+    failureLifetime: Duration = .seconds(15)
   ) {
     self.configuration = configuration
     self.session = session
-    self.catalog = BluemojiCatalog(configuration: configuration, session: session)
-    self.itemCache = BluemojiReadCache(limit: 1024, lifetime: verificationLifetime)
+    self.catalog = BluemojiCatalog(
+      configuration: configuration, session: session, failureLifetime: failureLifetime)
+    self.itemCache = BluemojiReadCache(
+      limit: 1024,
+      lifetime: verificationLifetime,
+      failureLifetime: failureLifetime,
+      shouldCacheError: { BluemojiError.isPermanentReadFailure($0) })
+    self.glyphCache = BluemojiReadCache(
+      limit: 256,
+      failureLifetime: failureLifetime,
+      shouldCacheError: { BluemojiError.isPermanentReadFailure($0) })
   }
 
   // MARK: Public
@@ -98,16 +110,18 @@ public actor BluemojiRenderer {
     var replacements: [Replacement] = []
     var isComplete = true
     for claim in validated {
-      guard let item = itemCache.cachedValue(for: claim.key) else {
+      guard let itemResult = itemCache.cachedResult(for: claim.key) else {
         isComplete = false
         continue
       }
+      guard case .success(let item) = itemResult else { continue }
       if item.adultOnly && !allowAdult { continue }  // gate → keep :alias:
       guard let key = Self.glyphKey(for: item) else { continue }
-      guard let glyph = glyphCache.cachedValue(for: key) else {
+      guard let glyphResult = glyphCache.cachedResult(for: key) else {
         isComplete = false
         continue
       }
+      guard case .success(let glyph) = glyphResult else { continue }
       if let run = AttributedString(adaptiveImageGlyph: glyph) {
         replacements.append(
           Replacement(charStart: claim.charStart, charEnd: claim.charEnd, run: run))
@@ -136,8 +150,8 @@ public actor BluemojiRenderer {
     let validClaims = Self.validatedClaims(claims, in: text, facets: facets)
     guard !validClaims.isEmpty else { return base }
 
-    // The AppView may not have indexed a recent upload yet. Deduplicate lookups
-    // within this post only, so the next render can retry misses.
+    // Deduplicate lookups within this post; permanent misses stay cached for a
+    // short TTL while transient failures retry on the next render.
     var uniqueKeys: [ItemKey] = []
     var seenKeys: Set<ItemKey> = []
     for claim in validClaims where seenKeys.insert(claim.key).inserted {
