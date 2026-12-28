@@ -59,10 +59,14 @@ private final class RedirectProtocol: URLProtocol {
   override func stopLoading() {}
 }
 
-private final class SuspendedAssetProtocol: URLProtocol, @unchecked Sendable {
+private final class SuspendedAssetProtocol: URLProtocol {
+  private struct Box: @unchecked Sendable {
+    let proto: SuspendedAssetProtocol
+  }
+
   private struct State: Sendable {
     var requests = 0
-    var active: SuspendedAssetProtocol?
+    var active: Box?
     var startWaiter: CheckedContinuation<Void, Never>?
   }
 
@@ -96,12 +100,12 @@ private final class SuspendedAssetProtocol: URLProtocol, @unchecked Sendable {
   }
 
   static func deliverNotFound() {
-    let active = state.withLock { state -> SuspendedAssetProtocol? in
+    let active = state.withLock { state -> Box? in
       let current = state.active
       state.active = nil
       return current
     }
-    active?.finishNotFound()
+    active?.proto.finishNotFound()
   }
 
   override class func canInit(with request: URLRequest) -> Bool { true }
@@ -113,9 +117,10 @@ private final class SuspendedAssetProtocol: URLProtocol, @unchecked Sendable {
       return
     }
     if url.lastPathComponent == BluemojiCatalogTests.asset {
+      let active = Box(proto: self)
       let waiter = Self.state.withLock { state -> CheckedContinuation<Void, Never>? in
         state.requests += 1
-        state.active = self
+        state.active = active
         let waiter = state.startWaiter
         state.startWaiter = nil
         return waiter
