@@ -147,11 +147,14 @@ public actor BluemojiRenderer {
   static let maximumClaimsPerPost = 32
   static let enrichBatchSize = 4
 
+  typealias GlyphForge = @Sendable (Data, String, String, CGFloat) -> NSAdaptiveImageGlyph?
+
   private let configuration: BluemojiConfiguration
   let session: URLSession
   private let catalog: BluemojiCatalog
   private let itemCache: BluemojiReadCache<ItemKey, VerifiedItem>
   private let glyphCache = BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>(limit: 256)
+  private let makeGlyph: GlyphForge
 
   public init(
     configuration: BluemojiConfiguration = .default,
@@ -163,12 +166,14 @@ public actor BluemojiRenderer {
   init(
     configuration: BluemojiConfiguration = .default,
     session: URLSession,
-    verificationLifetime: Duration
+    verificationLifetime: Duration,
+    makeGlyph: @escaping GlyphForge = BluemojiRenderer.defaultMakeGlyph
   ) {
     self.configuration = configuration
     self.session = session
     self.catalog = BluemojiCatalog(configuration: configuration, session: session)
     self.itemCache = BluemojiReadCache(limit: 1024, lifetime: verificationLifetime)
+    self.makeGlyph = makeGlyph
   }
 
   // MARK: Public
@@ -231,14 +236,90 @@ public actor BluemojiRenderer {
     policy: BluemojiLabelPolicy,
     placeholder: (@Sendable (VerifiedItem, BluemojiGatingReason) -> AttributedString)? = nil
   ) async -> BluemojiEnrichmentResult {
+    await Self.performEnrich(
+      base,
+      text: text,
+      facets: facets,
+      policy: policy,
+      placeholder: placeholder,
+      itemCache: itemCache,
+      glyphCache: glyphCache,
+      configuration: configuration,
+      catalog: catalog,
+      makeGlyph: makeGlyph)
+  }
+
+  /// Replace `blue.moji` facet ranges in `base` with verified glyph runs.
+  /// Gated items are replaced with safe fallback text; unresolved items remain unchanged.
+  ///
+  /// - Important: `base` must be the attributed form of `text` (same characters);
+  ///   facet byte offsets are computed against `text` and applied to `base`.
+  public func enrich(
+    _ base: AttributedString,
+    text: String,
+    facets: [AppBskyRichtextFacet],
+    allowAdult: Bool
+  ) async -> AttributedString {
+    await Self.performEnrich(
+      base,
+      text: text,
+      facets: facets,
+      policy: .default(allowAdult: allowAdult),
+      placeholder: nil,
+      itemCache: itemCache,
+      glyphCache: glyphCache,
+      configuration: configuration,
+      catalog: catalog,
+      makeGlyph: makeGlyph
+    ).attributedString
+  }
+
+  /// Pre-warm verified items and glyphs for a single post so subsequent
+  /// ``enrichCached(_:text:facets:allowAdult:)`` calls can resolve synchronously.
+  public func prefetch(
+    text: String,
+    facets: [AppBskyRichtextFacet],
+    allowAdult: Bool
+  ) async {
+    await prefetch(posts: [(text: text, facets: facets)], allowAdult: allowAdult)
+  }
+
+  /// Pre-warm verified items and glyphs for multiple posts so subsequent
+  /// ``enrichCached(_:text:facets:allowAdult:)`` calls can resolve synchronously.
+  public func prefetch(
+    posts: [(text: String, facets: [AppBskyRichtextFacet])],
+    allowAdult: Bool
+  ) async {
+    await Self.performPrefetch(
+      posts: posts,
+      allowAdult: allowAdult,
+      itemCache: itemCache,
+      glyphCache: glyphCache,
+      configuration: configuration,
+      catalog: catalog,
+      makeGlyph: makeGlyph)
+  }
+
+  private static func performEnrich(
+    _ base: AttributedString,
+    text: String,
+    facets: [AppBskyRichtextFacet],
+    policy: BluemojiLabelPolicy,
+    placeholder: (@Sendable (VerifiedItem, BluemojiGatingReason) -> AttributedString)?,
+    itemCache: BluemojiReadCache<ItemKey, VerifiedItem>,
+    glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
+    configuration: BluemojiConfiguration,
+    catalog: BluemojiCatalog,
+    makeGlyph: @escaping GlyphForge
+  ) async -> BluemojiEnrichmentResult {
     guard !Task.isCancelled else {
       return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
     }
-    let claims = BluemojiFacet.allClaims(in: facets).prefix(Self.maximumClaimsPerPost)
+    let claims = BluemojiFacet.allClaims(in: facets).prefix(maximumClaimsPerPost)
     guard !claims.isEmpty, String(base.characters).utf8.elementsEqual(text.utf8) else {
       return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
     }
-    let validClaims = Self.validatedClaims(claims, in: text, facets: facets)
+    let validClaims = validatedClaims(claims, in: text, facets: facets)
     guard !validClaims.isEmpty else {
       return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
     }
@@ -252,17 +333,19 @@ public actor BluemojiRenderer {
     }
 
     var resolved: [ItemKey: KeyResolution] = [:]
-    for start in stride(from: 0, to: uniqueKeys.count, by: Self.enrichBatchSize) {
+    for start in stride(from: 0, to: uniqueKeys.count, by: enrichBatchSize) {
       guard !Task.isCancelled else {
         return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
       }
-      let batch = uniqueKeys[start..<min(start + Self.enrichBatchSize, uniqueKeys.count)]
+      let batch = uniqueKeys[start..<min(start + enrichBatchSize, uniqueKeys.count)]
       let batchResults = await withTaskGroup(of: (ItemKey, KeyResolution).self) { group in
         for key in batch {
           group.addTask {
             guard !Task.isCancelled else { return (key, .transientFailure) }
             let item: VerifiedItem
-            switch await self.verifyOutcome(key) {
+            switch await verifyOutcome(
+              key, itemCache: itemCache, configuration: configuration, catalog: catalog)
+            {
             case .success(let verified):
               item = verified
             case .failure(.notFound):
@@ -275,7 +358,11 @@ public actor BluemojiRenderer {
               return (key, .gated(item, reason))
             case .allow:
               guard item.inlineCID != nil else { return (key, .notFound) }
-              guard !Task.isCancelled, let glyph = await self.glyph(for: item) else {
+              guard !Task.isCancelled,
+                let glyph = await glyph(
+                  for: item, glyphCache: glyphCache, configuration: configuration,
+                  catalog: catalog, makeGlyph: makeGlyph)
+              else {
                 return (key, .transientFailure)
               }
               return (key, .rendered(item, glyph))
@@ -324,52 +411,26 @@ public actor BluemojiRenderer {
       }
     }
     return BluemojiEnrichmentResult(
-      attributedString: Self.apply(replacements, to: base),
+      attributedString: apply(replacements, to: base),
       outcomes: outcomes)
   }
 
-  /// Replace `blue.moji` facet ranges in `base` with verified glyph runs.
-  /// Gated items are replaced with safe fallback text; unresolved items remain unchanged.
-  ///
-  /// - Important: `base` must be the attributed form of `text` (same characters);
-  ///   facet byte offsets are computed against `text` and applied to `base`.
-  public func enrich(
-    _ base: AttributedString,
-    text: String,
-    facets: [AppBskyRichtextFacet],
-    allowAdult: Bool
-  ) async -> AttributedString {
-    await enrich(
-      base,
-      text: text,
-      facets: facets,
-      policy: .default(allowAdult: allowAdult)
-    ).attributedString
-  }
-
-  /// Pre-warm verified items and glyphs for a single post so subsequent
-  /// ``enrichCached(_:text:facets:allowAdult:)`` calls can resolve synchronously.
-  public func prefetch(
-    text: String,
-    facets: [AppBskyRichtextFacet],
-    allowAdult: Bool
-  ) async {
-    await prefetch(posts: [(text: text, facets: facets)], allowAdult: allowAdult)
-  }
-
-  /// Pre-warm verified items and glyphs for multiple posts so subsequent
-  /// ``enrichCached(_:text:facets:allowAdult:)`` calls can resolve synchronously.
-  public func prefetch(
+  private static func performPrefetch(
     posts: [(text: String, facets: [AppBskyRichtextFacet])],
-    allowAdult: Bool
+    allowAdult: Bool,
+    itemCache: BluemojiReadCache<ItemKey, VerifiedItem>,
+    glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
+    configuration: BluemojiConfiguration,
+    catalog: BluemojiCatalog,
+    makeGlyph: @escaping GlyphForge
   ) async {
     var seen: Set<ItemKey> = []
     var keys: [ItemKey] = []
     for post in posts {
       let claims = BluemojiFacet.claims(in: post.facets, allowAdult: allowAdult)
-        .prefix(Self.maximumClaimsPerPost)
+        .prefix(maximumClaimsPerPost)
       guard !claims.isEmpty else { continue }
-      for claim in Self.validatedClaims(claims, in: post.text, facets: post.facets) {
+      for claim in validatedClaims(claims, in: post.text, facets: post.facets) {
         if seen.insert(claim.key).inserted {
           keys.append(claim.key)
         }
@@ -377,36 +438,55 @@ public actor BluemojiRenderer {
     }
     guard !keys.isEmpty else { return }
 
-    for start in stride(from: 0, to: keys.count, by: Self.enrichBatchSize) {
+    for start in stride(from: 0, to: keys.count, by: enrichBatchSize) {
       if Task.isCancelled { return }
-      let batch = keys[start..<min(start + Self.enrichBatchSize, keys.count)]
+      let batch = keys[start..<min(start + enrichBatchSize, keys.count)]
       await withTaskGroup(of: Void.self) { group in
         for key in batch {
           group.addTask {
-            await self.prefetchItem(key, allowAdult: allowAdult)
+            await prefetchItem(
+              key,
+              allowAdult: allowAdult,
+              itemCache: itemCache,
+              glyphCache: glyphCache,
+              configuration: configuration,
+              catalog: catalog,
+              makeGlyph: makeGlyph)
           }
         }
       }
     }
   }
 
-  private func prefetchItem(_ key: ItemKey, allowAdult: Bool) async {
-    guard !Task.isCancelled, let item = await verify(key) else { return }
+  private static func prefetchItem(
+    _ key: ItemKey,
+    allowAdult: Bool,
+    itemCache: BluemojiReadCache<ItemKey, VerifiedItem>,
+    glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
+    configuration: BluemojiConfiguration,
+    catalog: BluemojiCatalog,
+    makeGlyph: @escaping GlyphForge
+  ) async {
+    guard !Task.isCancelled,
+      let item = await verify(
+        key, itemCache: itemCache, configuration: configuration, catalog: catalog)
+    else { return }
     if case .gate = BluemojiLabelPolicy.default(allowAdult: allowAdult).evaluate(item) { return }
-    _ = await glyph(for: item)
+    _ = await glyph(
+      for: item, glyphCache: glyphCache, configuration: configuration, catalog: catalog,
+      makeGlyph: makeGlyph)
   }
 
   // MARK: Verification
 
-  func verify(
+  nonisolated func verify(
     did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
   ) async -> VerifiedItem? {
-    await verify(ItemKey(did: did, name: name, record: record))
-  }
-
-  private func verify(_ key: ItemKey) async -> VerifiedItem? {
-    guard case .success(let item) = await verifyOutcome(key) else { return nil }
-    return item
+    await Self.verify(
+      ItemKey(did: did, name: name, record: record),
+      itemCache: itemCache,
+      configuration: configuration,
+      catalog: catalog)
   }
 
   private enum VerifyResult: Sendable {
@@ -414,21 +494,28 @@ public actor BluemojiRenderer {
     case failure(BluemojiFacetOutcome.Status)
   }
 
-  private func verifyOutcome(_ key: ItemKey) async -> VerifyResult {
+  private static func verify(
+    _ key: ItemKey,
+    itemCache: BluemojiReadCache<ItemKey, VerifiedItem>,
+    configuration: BluemojiConfiguration,
+    catalog: BluemojiCatalog
+  ) async -> VerifiedItem? {
+    guard
+      case .success(let item) = await verifyOutcome(
+        key, itemCache: itemCache, configuration: configuration, catalog: catalog)
+    else { return nil }
+    return item
+  }
+
+  private static func verifyOutcome(
+    _ key: ItemKey,
+    itemCache: BluemojiReadCache<ItemKey, VerifiedItem>,
+    configuration: BluemojiConfiguration,
+    catalog: BluemojiCatalog
+  ) async -> VerifyResult {
     do {
-      let item = try await itemCache.value(for: key) { [configuration, catalog] in
-        let url = try configuration.requestURL(
-          BlueMojiCollectionGetItem.typeIdentifier,
-          [
-            "repo": key.did,
-            "name": BluemojiCatalog.lookupName(key.name, key: key.record?.uri.recordKey),
-          ])
-        // The local HTTP cache must not outlive our verification of labels and identity.
-        let data = try await catalog.download(url, maximumBytes: Self.maximumVerificationBytes)
-        guard let item = Self.decodeItem(data, record: key.record), item.did == key.did,
-          item.name == key.name
-        else { throw BluemojiError.unavailable }
-        return item
+      let item = try await itemCache.value(for: key) {
+        try await performVerify(key: key, configuration: configuration, catalog: catalog)
       }
       return .success(item)
     } catch BluemojiError.unavailable {
@@ -436,6 +523,25 @@ public actor BluemojiRenderer {
     } catch {
       return .failure(.transientFailure)
     }
+  }
+
+  private static func performVerify(
+    key: ItemKey,
+    configuration: BluemojiConfiguration,
+    catalog: BluemojiCatalog
+  ) async throws -> VerifiedItem {
+    let url = try configuration.requestURL(
+      BlueMojiCollectionGetItem.typeIdentifier,
+      [
+        "repo": key.did,
+        "name": BluemojiCatalog.lookupName(key.name, key: key.record?.uri.recordKey),
+      ])
+    // The local HTTP cache must not outlive our verification of labels and identity.
+    let data = try await catalog.download(url, maximumBytes: maximumVerificationBytes)
+    guard let item = decodeItem(data, record: key.record), item.did == key.did,
+      item.name == key.name
+    else { throw BluemojiError.unavailable }
+    return item
   }
 
   /// Decode a `getItem` response body into a ``VerifiedItem``. Returns `nil` if the
@@ -475,19 +581,52 @@ public actor BluemojiRenderer {
 
   // MARK: Glyph
 
-  func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
-    guard let key = Self.glyphKey(for: item) else { return nil }
-    return try? await glyphCache.value(for: key) { [configuration, catalog] in
-      try await Self.performGlyph(
-        item: item, key: key, configuration: configuration, catalog: catalog)
+  nonisolated func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
+    await Self.glyph(
+      for: item,
+      glyphCache: glyphCache,
+      configuration: configuration,
+      catalog: catalog,
+      makeGlyph: makeGlyph)
+  }
+
+  private static func glyph(
+    for item: VerifiedItem,
+    glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
+    configuration: BluemojiConfiguration,
+    catalog: BluemojiCatalog,
+    makeGlyph: @escaping GlyphForge
+  ) async -> NSAdaptiveImageGlyph? {
+    guard let key = glyphKey(for: item) else { return nil }
+    return try? await glyphCache.value(for: key) {
+      try await performGlyph(
+        item: item,
+        key: key,
+        configuration: configuration,
+        catalog: catalog,
+        makeGlyph: makeGlyph)
     }
+  }
+
+  static func defaultMakeGlyph(
+    imageData: Data,
+    contentIdentifier: String,
+    accessibilityDescription: String,
+    maximumDimension: CGFloat
+  ) -> NSAdaptiveImageGlyph? {
+    AdaptiveImageGlyphForge.makeGlyph(
+      imageData: imageData,
+      contentIdentifier: contentIdentifier,
+      accessibilityDescription: accessibilityDescription,
+      maximumDimension: maximumDimension)
   }
 
   private static func performGlyph(
     item: VerifiedItem,
     key: GlyphKey,
     configuration: BluemojiConfiguration,
-    catalog: BluemojiCatalog
+    catalog: BluemojiCatalog,
+    makeGlyph: @escaping GlyphForge
   ) async throws -> NSAdaptiveImageGlyph {
     try Task.checkCancellation()
     let baseHost = try configuration.validatedHost()
@@ -501,10 +640,8 @@ public actor BluemojiRenderer {
     // separate descriptions for the same blob without embedding alt text in IDs.
     let version = Data(SHA256.hash(data: Data(key.description.utf8))).base64EncodedString()
     guard
-      let glyph = AdaptiveImageGlyphForge.makeGlyph(
-        imageData: data, contentIdentifier: "\(key.identifier)/\(version)",
-        accessibilityDescription: key.description,
-        maximumDimension: configuration.maximumDimension)
+      let glyph = makeGlyph(
+        data, "\(key.identifier)/\(version)", key.description, configuration.maximumDimension)
     else { throw BluemojiError.invalidImage }
     return glyph
   }

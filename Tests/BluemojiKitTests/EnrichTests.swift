@@ -78,6 +78,9 @@ struct EnrichTests {
   static let did = "did:plc:w5pfavrjij2ax3ur34tvbkg2"
   static let samplePNGData = sampleImage(type: .png)
   static let cid = rawSHA256CID(for: samplePNGData)
+  static let sampleWebPData = Data(
+    base64Encoded: "UklGRiQAAABXRUJQVlA4TBcAAAAvf8AfAAdQs2pUvv9hABLC//9KRP9T/wA=")!
+  static let webpCID = rawSHA256CID(for: sampleWebPData)
 
   static func rawSHA256CID(for data: Data) -> String {
     let alphabet = Array("abcdefghijklmnopqrstuvwxyz234567".utf8)
@@ -1231,5 +1234,64 @@ struct EnrichTests {
         png128CID: bad, webp128CID: nil, animated128CID: nil)
       #expect(await renderer.glyph(for: badCID) == nil)
     }
+  }
+
+  @Test("VerifiedItem.inlineCID prefers WebP over PNG and preserves fallbacks")
+  func inlineCIDFormatPreference() {
+    let allFormats = VerifiedItem(
+      did: Self.did, name: ":test1:", alt: "test1", adultOnly: false,
+      png128CID: Self.cid, webp128CID: Self.webpCID, animated128CID: "bafkreianimated")
+    #expect(allFormats.inlineCID == Self.webpCID)
+
+    let webpAndPNG = VerifiedItem(
+      did: Self.did, name: ":test1:", alt: "test1", adultOnly: false,
+      png128CID: Self.cid, webp128CID: Self.webpCID, animated128CID: nil)
+    #expect(webpAndPNG.inlineCID == Self.webpCID)
+
+    let pngFallback = VerifiedItem(
+      did: Self.did, name: ":test1:", alt: "test1", adultOnly: false,
+      png128CID: Self.cid, webp128CID: nil, animated128CID: "bafkreianimated")
+    #expect(pngFallback.inlineCID == Self.cid)
+
+    let animatedFallback = VerifiedItem(
+      did: Self.did, name: ":test1:", alt: "test1", adultOnly: false,
+      png128CID: nil, webp128CID: nil, animated128CID: "bafkreianimated")
+    #expect(animatedFallback.inlineCID == "bafkreianimated")
+
+    let none = VerifiedItem(
+      did: Self.did, name: ":test1:", alt: "test1", adultOnly: false,
+      png128CID: nil, webp128CID: nil, animated128CID: nil)
+    #expect(none.inlineCID == nil)
+  }
+
+  @Test("enrich fetches WebP CID when both webp_128 and png_128 are present")
+  func enrichPrefersWebPOverPNG() async {
+    defer { StubURLProtocol.headersHandler = nil }
+    let dualFormatItem = Data(
+      """
+      {"uri":"at://\(Self.did)/blue.moji.collection.item/test1","item":{"$type":"blue.moji.collection.item#itemView","uri":"at://\(Self.did)/blue.moji.collection.item/test1","cid":"bafyreigcbejsa3332dexqnqg5t5nx5d46g57u2nndfotuiwjsq3hvsmkfa","did":"\(Self.did)","name":":test1:","alt":"test1","createdAt":"2026-07-08T19:13:10.369Z","formats":{"$type":"blue.moji.collection.item#formats_v1","png_128":{"ref":{"$link":"\(Self.cid)"},"size":21278,"$type":"blob","mimeType":"image/png"},"webp_128":{"ref":{"$link":"\(Self.webpCID)"},"size":\(Self.sampleWebPData.count),"$type":"blob","mimeType":"image/webp"}},"adultOnly":false}}
+      """.utf8)
+    let fetchedImagePaths = Mutex<[String]>([])
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, dualFormatItem) }
+      if url.path.contains("/img/") {
+        fetchedImagePaths.withLock { $0.append(url.path) }
+        if url.lastPathComponent == Self.webpCID {
+          return (200, Self.sampleWebPData)
+        }
+        return (404, Data())
+      }
+      return (404, Data())
+    }
+    StubURLProtocol.headersHandler = { url in
+      url.path.contains("/img/")
+        ? ["Content-Type": "image/webp"]
+        : ["Content-Type": "application/json"]
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let out = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(String(out.characters) == "hi \u{FFFC}")
+    #expect(fetchedImagePaths.withLock { $0 } == ["/img/\(Self.did)/\(Self.webpCID)"])
   }
 }

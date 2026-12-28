@@ -71,8 +71,8 @@ public struct VerifiedItem: Sendable, Equatable {
     return character.unicodeScalars.contains(where: { $0.properties.generalCategory != .format })
   }
 
-  /// Preferred inline blob CID (PNG first — simplest to decode).
-  public var inlineCID: String? { png128CID ?? webp128CID ?? animated128CID }
+  /// Preferred inline blob CID (WebP first, falling back to PNG then animated).
+  public var inlineCID: String? { webp128CID ?? png128CID ?? animated128CID }
 }
 
 private struct ActiveLabelKey: Hashable {
