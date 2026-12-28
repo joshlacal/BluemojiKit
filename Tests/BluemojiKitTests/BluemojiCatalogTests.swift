@@ -59,6 +59,90 @@ private final class RedirectProtocol: URLProtocol {
   override func stopLoading() {}
 }
 
+private final class SuspendedAssetProtocol: URLProtocol, @unchecked Sendable {
+  private struct State: Sendable {
+    var requests = 0
+    var active: SuspendedAssetProtocol?
+    var startWaiter: CheckedContinuation<Void, Never>?
+  }
+
+  private static let state = Mutex(State())
+
+  static var requestCount: Int {
+    state.withLock { $0.requests }
+  }
+
+  static func reset() {
+    state.withLock { state in
+      state.requests = 0
+      state.active = nil
+      state.startWaiter = nil
+    }
+  }
+
+  static func waitUntilStarted() async {
+    await withCheckedContinuation { continuation in
+      let alreadyStarted = state.withLock { state -> Bool in
+        if state.active != nil {
+          return true
+        }
+        state.startWaiter = continuation
+        return false
+      }
+      if alreadyStarted {
+        continuation.resume()
+      }
+    }
+  }
+
+  static func deliverNotFound() {
+    let active = state.withLock { state -> SuspendedAssetProtocol? in
+      let current = state.active
+      state.active = nil
+      return current
+    }
+    active?.finishNotFound()
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    if url.lastPathComponent == BluemojiCatalogTests.asset {
+      let waiter = Self.state.withLock { state -> CheckedContinuation<Void, Never>? in
+        state.requests += 1
+        state.active = self
+        let waiter = state.startWaiter
+        state.startWaiter = nil
+        return waiter
+      }
+      waiter?.resume()
+      return
+    }
+    let (code, data, headers) = BluemojiCatalogTests.response(url)
+    let response = HTTPURLResponse(
+      url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
+
+  private func finishNotFound() {
+    guard let url = request.url else { return }
+    let response = HTTPURLResponse(
+      url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data())
+    client?.urlProtocolDidFinishLoading(self)
+  }
+}
+
 @Suite("Public catalog and authenticated publishing")
 struct BluemojiCatalogTests {
   static let did = EnrichTests.did
@@ -793,6 +877,32 @@ struct BluemojiCatalogTests {
     await client.seedUpload(item, inline: EnrichTests.samplePNG(), sticker: nil)
     let seeded = try await client.imageData(for: item)
     #expect(seeded == EnrichTests.samplePNG())
+  }
+
+  @Test func seedUploadSurvivesLateNotFoundFromInFlightLoad() async throws {
+    SuspendedAssetProtocol.reset()
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [SuspendedAssetProtocol.self]
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://upload.test")!),
+      session: URLSession(configuration: config))
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let seededBytes = EnrichTests.samplePNG()
+
+    let inFlight = Task {
+      try await client.imageData(for: item)
+    }
+    await SuspendedAssetProtocol.waitUntilStarted()
+    await client.seedUpload(item, inline: seededBytes, sticker: nil)
+    SuspendedAssetProtocol.deliverNotFound()
+
+    await #expect(throws: BluemojiError.unavailable) {
+      try await inFlight.value
+    }
+
+    let next = try await client.imageData(for: item)
+    #expect(next == seededBytes)
+    #expect(SuspendedAssetProtocol.requestCount == 1)
   }
 
   @Test func resolveAliasBeforePermission() throws {

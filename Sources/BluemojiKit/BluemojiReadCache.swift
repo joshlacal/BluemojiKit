@@ -8,6 +8,7 @@ actor BluemojiReadCache<Key: Hashable & Sendable, Value: Sendable> {
     let id: UInt64
     let task: Task<Void, Never>
     var waiters: [UInt64: CheckedContinuation<Value, Error>]
+    var invalidated = false
   }
 
   private typealias Entry = (expires: ContinuousClock.Instant?, result: Result<Value, Error>)
@@ -48,6 +49,10 @@ actor BluemojiReadCache<Key: Hashable & Sendable, Value: Sendable> {
   func insert(_ value: Value, for key: Key) {
     let expires = lifetime.map { ContinuousClock.Instant.now + $0 }
     storage.withLock { $0.set((expires, .success(value)), forKey: key) }
+    if var existing = pending[key] {
+      existing.invalidated = true
+      pending[key] = existing
+    }
   }
 
   func value(for key: Key, load: @escaping @Sendable () async throws -> Value) async throws -> Value
@@ -120,13 +125,15 @@ actor BluemojiReadCache<Key: Hashable & Sendable, Value: Sendable> {
   private func finish(for key: Key, pendingID: UInt64, result: Result<Value, Error>) {
     guard let existing = pending[key], existing.id == pendingID else { return }
     pending[key] = nil
-    switch result {
-    case .success(let value):
-      insert(value, for: key)
-    case .failure(let error):
-      if !(error is CancellationError), failureLifetime > .zero, shouldCacheError(error) {
-        let expires = ContinuousClock.Instant.now + failureLifetime
-        storage.withLock { $0.set((expires, .failure(error)), forKey: key) }
+    if !existing.invalidated {
+      switch result {
+      case .success(let value):
+        insert(value, for: key)
+      case .failure(let error):
+        if !(error is CancellationError), failureLifetime > .zero, shouldCacheError(error) {
+          let expires = ContinuousClock.Instant.now + failureLifetime
+          storage.withLock { $0.set((expires, .failure(error)), forKey: key) }
+        }
       }
     }
     for continuation in existing.waiters.values {
