@@ -1,7 +1,4 @@
-import CoreGraphics
-import CryptoKit
 import Foundation
-import ImageIO
 import Petrel
 import Synchronization
 import Testing
@@ -20,30 +17,7 @@ private enum CustomTagAttribute: AttributedStringKey {
   static let name = "BluemojiKitTests.CustomTag"
 }
 
-// MARK: - URLProtocol stub
-
-final class StubURLProtocol: URLProtocol {
-  nonisolated(unsafe) static var handler: (@Sendable (URL) -> (Int, Data))?
-  nonisolated(unsafe) static var headersHandler: (@Sendable (URL) -> [String: String])?
-  override class func canInit(with request: URLRequest) -> Bool { true }
-  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-  override func startLoading() {
-    guard let url = request.url, let (status, data) = Self.handler?(url) else {
-      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
-      return
-    }
-    let headers =
-      Self.headersHandler?(url)
-      ?? (url.path.contains("/img/")
-        ? ["Content-Type": "image/png"] : ["Content-Type": "application/json"])
-    let response = HTTPURLResponse(
-      url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
-    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: data)
-    client?.urlProtocolDidFinishLoading(self)
-  }
-  override func stopLoading() {}
-}
+// MARK: - HoldImageURLProtocol
 
 final class HoldImageURLProtocol: URLProtocol {
   static let started = Mutex(0)
@@ -76,32 +50,10 @@ final class HoldImageURLProtocol: URLProtocol {
 @Suite("Enrich", .serialized)
 struct EnrichTests {
   static let did = "did:plc:w5pfavrjij2ax3ur34tvbkg2"
-  static let samplePNGData = sampleImage(type: .png)
-  static let cid = rawSHA256CID(for: samplePNGData)
+  static let cid = TestFixtures.samplePNGCID
   static let sampleWebPData = Data(
     base64Encoded: "UklGRiQAAABXRUJQVlA4TBcAAAAvf8AfAAdQs2pUvv9hABLC//9KRP9T/wA=")!
-  static let webpCID = rawSHA256CID(for: sampleWebPData)
-
-  static func rawSHA256CID(for data: Data) -> String {
-    let alphabet = Array("abcdefghijklmnopqrstuvwxyz234567".utf8)
-    var raw = Data([0x01, 0x55, 0x12, 0x20])
-    raw.append(contentsOf: SHA256.hash(data: data))
-    var encoded: [UInt8] = [UInt8(ascii: "b")]
-    var buffer: UInt32 = 0
-    var bits = 0
-    for byte in raw {
-      buffer = (buffer << 8) | UInt32(byte)
-      bits += 8
-      while bits >= 5 {
-        bits -= 5
-        encoded.append(alphabet[Int((buffer >> bits) & 0x1F)])
-      }
-    }
-    if bits > 0 {
-      encoded.append(alphabet[Int((buffer << (5 - bits)) & 0x1F)])
-    }
-    return String(decoding: encoded, as: UTF8.self)
-  }
+  static let webpCID = TestFixtures.rawSHA256CID(for: sampleWebPData)
 
   static func getItemJSON(adult: Bool, cid: String = EnrichTests.cid) -> Data {
     """
@@ -109,29 +61,10 @@ struct EnrichTests {
     """.data(using: .utf8)!
   }
 
-  static func samplePNG() -> Data { samplePNGData }
-
-  static func sampleImage(
-    type: UTType,
-    red: CGFloat = 0.1, green: CGFloat = 0.4, blue: CGFloat = 0.95
-  ) -> Data {
-    let alphaInfo: CGImageAlphaInfo = type == .jpeg ? .noneSkipLast : .premultipliedLast
-    let ctx = CGContext(
-      data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
-      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: alphaInfo.rawValue)!
-    ctx.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: 1))
-    ctx.fillEllipse(in: CGRect(x: 8, y: 8, width: 112, height: 112))
-    let out = NSMutableData()
-    let dest = CGImageDestinationCreateWithData(out, type.identifier as CFString, 1, nil)!
-    CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
-    CGImageDestinationFinalize(dest)
-    return out as Data
-  }
+  static func samplePNG() -> Data { TestFixtures.samplePNG() }
 
   static func session() -> URLSession {
-    let config = URLSessionConfiguration.ephemeral
-    config.protocolClasses = [StubURLProtocol.self]
-    return URLSession(configuration: config)
+    TestFixtures.makeSession(protocolClasses: [StubURLProtocol.self])
   }
 
   /// Facet claim over ":test1:" in "hi :test1:" (bytes 3..10) by default.
@@ -468,7 +401,7 @@ struct EnrichTests {
   @Test("permanent /img/ failures are negatively cached across renders")
   func permanentImageFailuresAreCached() async {
     let corrupt = Data("not a valid image".utf8)
-    let corruptCID = Self.rawSHA256CID(for: corrupt)
+    let corruptCID = TestFixtures.rawSHA256CID(for: corrupt)
     let cases: [(status: Int, body: Data, cid: String)] = [
       (404, Data(), Self.cid),
       (410, Data(), Self.cid),
@@ -784,19 +717,112 @@ struct EnrichTests {
 
   @Test("oversized verify response fails gracefully and keeps the alias text")
   func oversizedVerifyResponse() async {
-    let oversized = Data(
-      repeating: UInt8(ascii: " "), count: BluemojiRenderer.maximumVerificationBytes + 1)
+    #expect(BluemojiRenderer.maximumVerificationBytes == 65_536)
+    let validJSON = Self.getItemJSON(adult: false)
+    let padding = Data(
+      repeating: UInt8(ascii: " "),
+      count: BluemojiRenderer.maximumVerificationBytes - validJSON.count + 1)
+    let oversized = validJSON + padding
+    #expect(oversized.count == 65_537)
     StubURLProtocol.handler = { url in
       if url.path.contains("getItem") { return (200, oversized) }
       Issue.record("Unexpected raster fetch after oversized verify")
       return (404, Data())
     }
     let renderer = BluemojiRenderer(session: Self.session())
-    let verified = await renderer.verify(did: Self.did, name: ":test1:")
-    #expect(verified == nil)
     let out = await renderer.enrich(
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
     #expect(String(out.characters) == "hi :test1:")
+    let cached = renderer.enrichCached(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(cached.isComplete)
+    #expect(String(cached.attributedString.characters) == "hi :test1:")
+    let verified = await renderer.verify(did: Self.did, name: ":test1:")
+    #expect(verified == nil)
+  }
+
+  @Test("omitted item-view DID fails verification and keeps the alias text")
+  func omittedItemViewDIDFallsBackToAlias() async throws {
+    let source = String(decoding: Self.getItemJSON(adult: false), as: UTF8.self)
+    let withoutDID = source.replacingOccurrences(of: #""did":"\#(Self.did)","#, with: "")
+    #expect(withoutDID != source)
+    let payload = Data(withoutDID.utf8)
+
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, payload) }
+      Issue.record("Unexpected raster fetch after omitted item-view DID")
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let out = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(String(out.characters) == "hi :test1:")
+    let cached = renderer.enrichCached(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(cached.isComplete)
+    #expect(String(cached.attributedString.characters) == "hi :test1:")
+    #expect(await renderer.verify(did: Self.did, name: ":test1:") == nil)
+
+    // Even when a catalog lookup warms the shared record cache with a URI-derived DID,
+    // verified and cached verified lookups still require a concrete item-view DID.
+    let catalog = BluemojiCatalog(session: Self.session())
+    let item = try await catalog.item(did: Self.did, name: ":test1:")
+    #expect(item.did == Self.did)
+    #expect(catalog.cachedVerifiedItem(did: Self.did, name: ":test1:") == nil)
+    #expect(await catalog.verify(did: Self.did, name: ":test1:") == nil)
+  }
+
+  @Test("renderer verification sends reloadIgnoringLocalCacheData")
+  func verifyIgnoresLocalHTTPCache() async {
+    defer { StubURLProtocol.requestHandler = nil }
+    let observedPolicies = Mutex<[URLRequest.CachePolicy]>([])
+    StubURLProtocol.requestHandler = { request in
+      observedPolicies.withLock { $0.append(request.cachePolicy) }
+      if request.url?.path.contains("getItem") == true {
+        return (200, Self.getItemJSON(adult: false), ["Content-Type": "application/json"])
+      }
+      return (404, Data(), nil)
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let verified = await renderer.verify(did: Self.did, name: ":test1:")
+    #expect(verified?.name == ":test1:")
+    #expect(observedPolicies.withLock { $0 } == [.reloadIgnoringLocalCacheData])
+  }
+
+  @Test("renderer verification enforces strong-reference URI and CID equality")
+  func verifyStrongReferenceValidation() async throws {
+    let networkCalls = Mutex(0)
+    StubURLProtocol.handler = { url in
+      networkCalls.withLock { $0 += 1 }
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let matchingRef = try ComAtprotoRepoStrongRef(
+      uri: ATProtocolURI(uriString: "at://\(Self.did)/blue.moji.collection.item/test1"),
+      cid: CIDString(cidString: "bafyreigcbejsa3332dexqnqg5t5nx5d46g57u2nndfotuiwjsq3hvsmkfa"))
+    let verified = await renderer.verify(did: Self.did, name: ":test1:", record: matchingRef)
+    #expect(verified?.name == ":test1:")
+    #expect(networkCalls.withLock { $0 } == 1)
+
+    let wrongCIDRef = try ComAtprotoRepoStrongRef(
+      uri: matchingRef.uri,
+      cid: CIDString(cidString: Self.cid))
+    #expect(await renderer.verify(did: Self.did, name: ":test1:", record: wrongCIDRef) == nil)
+    #expect(networkCalls.withLock { $0 } == 1)
+
+    let wrongCollectionRef = try ComAtprotoRepoStrongRef(
+      uri: ATProtocolURI(uriString: "at://\(Self.did)/app.bsky.feed.post/test1"),
+      cid: matchingRef.cid)
+    #expect(
+      await renderer.verify(did: Self.did, name: ":test1:", record: wrongCollectionRef) == nil)
+
+    let wrongDIDRef = try ComAtprotoRepoStrongRef(
+      uri: ATProtocolURI(
+        uriString: "at://did:plc:4prkargawaafljpw576fztej/blue.moji.collection.item/test1"),
+      cid: matchingRef.cid)
+    #expect(await renderer.verify(did: Self.did, name: ":test1:", record: wrongDIDRef) == nil)
+    #expect(networkCalls.withLock { $0 } == 1)
   }
 
   @Test("non-HTTPS host never performs network requests and keeps alias text")
@@ -910,7 +936,7 @@ struct EnrichTests {
 
   @Test("mismatched CID digest falls back to alias text")
   func tamperedBlobFallsBackToAlias() async {
-    let tampered = Self.sampleImage(type: .png, red: 0.9, green: 0.1, blue: 0.1)
+    let tampered = TestFixtures.sampleImage(type: .png, red: 0.9, green: 0.1, blue: 0.1)
     StubURLProtocol.handler = { url in
       if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
       if url.path.contains("/img/") { return (200, tampered) }
@@ -970,8 +996,8 @@ struct EnrichTests {
   @Test("disallowed ImageIO formats fall back to alias text even with matching CID")
   func disallowedImageFormatFallsBackToAlias() async {
     for type in [UTType.jpeg, UTType.tiff] {
-      let bytes = Self.sampleImage(type: type)
-      let cid = Self.rawSHA256CID(for: bytes)
+      let bytes = TestFixtures.sampleImage(type: type)
+      let cid = TestFixtures.rawSHA256CID(for: bytes)
       StubURLProtocol.handler = { url in
         if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false, cid: cid)) }
         if url.path.contains("/img/") { return (200, bytes) }

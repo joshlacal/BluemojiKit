@@ -1,24 +1,39 @@
 #!/usr/bin/env bash
-# Builds the DocC site for BluemojiKit into ./_site, ready for GitHub Pages
-# (https://joshlacal.github.io/BluemojiKit/). The same script runs in CI and locally.
+# Builds the static DocC site for BluemojiKit into _site/ (served at
+# https://joshlacal.github.io/BluemojiKit/). Mirrors the shared DocC CI workflow.
 set -euo pipefail
+shopt -s nullglob
 cd "$(dirname "$0")/.."
 
-SCHEME="BluemojiKit"
-MODULE="bluemojikit"
+MODULE="BluemojiKit"
 BASE_PATH="BluemojiKit"
-export PETREL_LOCAL_INTEGRATION=0
+SLUG=$(printf '%s' "$MODULE" | tr '[:upper:]' '[:lower:]')
+
+rm -rf _site
+if [[ -d .build ]]; then
+  find .build -type d -name symbolgraph -exec rm -rf {} +
+fi
 
 # Build public symbols with SwiftPM, just as for a package consumer. Xcode's
 # dependency warning overrides and interactive macro prompts break headless builds.
 xcrun swift package dump-symbol-graph --minimum-access-level public
-# Swift Build uses .build/out, while the native builder uses a platform triple.
-graph=$(find .build -path "*/symbolgraph/$SCHEME.symbols.json" -print -quit)
-test -s "$graph" || { echo "error: no public symbol graph for $SCHEME" >&2; exit 1; }
 
-xcrun docc convert "Sources/$SCHEME/$SCHEME.docc" \
-  --additional-symbol-graph-dir "$(dirname "$graph")" \
-  --transform-for-static-hosting --hosting-base-path "$BASE_PATH" \
+# Swift Build uses .build/out, while the native builder uses a platform triple.
+graph=$(find .build -path "*/symbolgraph/$MODULE.symbols.json" -print -quit)
+test -s "$graph" || { echo "error: no public symbol graph for $MODULE" >&2; exit 1; }
+
+symbol_dir=$(mktemp -d "${TMPDIR:-/tmp}/docc-symbols.XXXXXX")
+trap 'rm -rf "$symbol_dir"' EXIT
+graph_dir="$(dirname "$graph")"
+cp "$graph" "$symbol_dir/"
+for ext in "$graph_dir/$MODULE@"*.symbols.json; do
+  cp "$ext" "$symbol_dir/"
+done
+
+xcrun docc convert "Sources/$MODULE/$MODULE.docc" \
+  --additional-symbol-graph-dir "$symbol_dir" \
+  --transform-for-static-hosting \
+  --hosting-base-path "$BASE_PATH" \
   --output-path _site
 
 cat > _site/index.html <<HTML
@@ -26,15 +41,15 @@ cat > _site/index.html <<HTML
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>$SCHEME documentation</title>
-<link rel="canonical" href="documentation/$MODULE/">
-<meta http-equiv="refresh" content="0; url=documentation/$MODULE/">
+<title>$MODULE documentation</title>
+<link rel="canonical" href="documentation/$SLUG/">
+<meta http-equiv="refresh" content="0; url=documentation/$SLUG/">
 </head>
-<body><p><a href="documentation/$MODULE/">$SCHEME documentation</a></p></body>
+<body><p><a href="documentation/$SLUG/">$MODULE documentation</a></p></body>
 </html>
 HTML
 touch _site/.nojekyll
 
-test -f "_site/documentation/$MODULE/index.html"
-test -f "_site/data/documentation/$MODULE.json"
-echo "Site ready in _site/"
+test -f "_site/documentation/$SLUG/index.html"
+test -f "_site/data/documentation/$SLUG.json"
+echo "Site ready in _site/documentation/$SLUG/"
