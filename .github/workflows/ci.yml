@@ -1,7 +1,8 @@
 name: CI
 
 # Runs swift-format lint, Debug and Release unit tests with strict concurrency
-# and warnings-as-errors, and Release builds against the iOS simulator SDK.
+# and warnings-as-errors, and verifies Release builds against the iOS simulator
+# SDK in a separate job.
 # BLUEMOJI_LIVE is intentionally unset so LiveIntegrationTests remains skipped.
 
 'on':
@@ -47,8 +48,8 @@ jobs:
           test "${#files[@]}" -gt 0
           xcrun swift format lint --strict --configuration .swift-format "${files[@]}"
 
-  build-and-test:
-    name: Test and build SDKs
+  test:
+    name: Run Swift tests
     runs-on: xcode-27
     timeout-minutes: 45
     env:
@@ -78,6 +79,28 @@ jobs:
           xcrun swift test -c release \
             -Xswiftc -strict-concurrency=complete \
             -Xswiftc -warnings-as-errors
+
+  build-ios:
+    name: Build iOS simulator SDK in Release
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      # Petrel 3 requires Swift 6.4.
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun swift --version
 
       - name: Build iOS simulator SDK in Release
         run: |
