@@ -11,11 +11,13 @@ let package = Package(
     .package(url: "https://github.com/joshlacal/AdaptiveGlyphKit.git", from: "0.1.0"),
   ],
   targets: [
-    .target(name: "BluemojiKit", dependencies: [
-      .product(name: "Petrel", package: "Petrel"),
-      .product(name: "PetrelBluemoji", package: "PetrelBluemoji"),
-      .product(name: "AdaptiveGlyphKit", package: "AdaptiveGlyphKit"),
-    ]),
+    .target(
+      name: "BluemojiKit",
+      dependencies: [
+        .product(name: "Petrel", package: "Petrel"),
+        .product(name: "PetrelBluemoji", package: "PetrelBluemoji"),
+        .product(name: "AdaptiveGlyphKit", package: "AdaptiveGlyphKit"),
+      ]),
     .testTarget(name: "BluemojiKitTests", dependencies: ["BluemojiKit"]),
   ]
 )

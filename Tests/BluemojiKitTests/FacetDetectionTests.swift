@@ -1,5 +1,6 @@
 import Petrel
 import Testing
+
 @testable import BluemojiKit
 
 @Suite("Facet detection")
@@ -12,11 +13,12 @@ struct FacetDetectionTests {
     did: String = "did:plc:x", name: String = ":blobcat:",
     start: Int = 3, end: Int = 12
   ) -> AppBskyRichtextFacet {
-    let object = ATProtocolUnknown.data(.object([
-      "$type": .string(type),
-      "did": .string(did),
-      "name": .string(name),
-    ]))
+    let object = ATProtocolUnknown.data(
+      .object([
+        "$type": .string(type),
+        "did": .string(did),
+        "name": .string(name),
+      ]))
     return AppBskyRichtextFacet(
       index: AppBskyRichtextFacet.ByteSlice(byteStart: start, byteEnd: end),
       features: [.unexpected(object)])
@@ -25,7 +27,8 @@ struct FacetDetectionTests {
   @Test("extracts a claim from a blue.moji facet")
   func extractsClaim() {
     let claims = BluemojiFacet.claims(in: [bluemojiFacet()])
-    #expect(claims == [BluemojiClaim(did: "did:plc:x", name: ":blobcat:", byteStart: 3, byteEnd: 12)])
+    #expect(
+      claims == [BluemojiClaim(did: "did:plc:x", name: ":blobcat:", byteStart: 3, byteEnd: 12)])
   }
 
   @Test("ignores non-bluemoji unexpected facets") func ignoresOther() {
@@ -38,11 +41,15 @@ struct FacetDetectionTests {
     let valid = bluemojiFacet()
     let malformed = AppBskyRichtextFacet(
       index: valid.index,
-      features: [.unexpected(.data(.object([
-        "$type": .string(BluemojiFacet.type),
-        "did": .string("did:plc:x"),
-        "name": .bool(false),
-      ])))])
+      features: [
+        .unexpected(
+          .data(
+            .object([
+              "$type": .string(BluemojiFacet.type),
+              "did": .string("did:plc:x"),
+              "name": .bool(false),
+            ])))
+      ])
     #expect(BluemojiFacet.claims(in: [malformed, valid]) == BluemojiFacet.claims(in: [valid]))
   }
 

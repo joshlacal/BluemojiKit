@@ -62,7 +62,7 @@ let item = try await catalog.upload(
   imageData: imageData, sticker: true)
 ```
 
-Uploading **publishes a public record** in the signed-in account's repository. Obtain consent to publish first. The account needs permission to upload PNG blobs and create `blue.moji.collection.item` records. An existing alias is never replaced. The writer accepts the ASCII subset of [RFC 0005](https://github.com/aendra-rininsland/bluemoji/blob/main/rfcs/0005-internationalised-aliases.md) and exports static, metadata-free PNGs at 128 pixels on the longest edge. Optional stickers use 512 pixels on the longest edge when possible. If a detailed image exceeds the 512,000-byte sticker limit, the encoder tries 448, 384 and 352 pixels in order, preserving aspect ratio and transparency. The original stays on the device. The AppView may need time to index a new upload.
+Uploading **publishes a public record** in the signed-in account's repository. Obtain consent to publish first. The account needs permission to upload PNG blobs and create `blue.moji.collection.item` records. An existing alias is never replaced. The writer accepts the ASCII subset of [RFC 0005](https://github.com/aendra-rininsland/bluemoji/blob/main/rfcs/0005-internationalised-aliases.md) and exports static, metadata-free PNGs up to 128 pixels and optionally up to 512 pixels on the longest edge without upscaling smaller artwork. Wide-gamut Display P3 color is preserved, opaque images drop unused alpha channels, and detailed images step down in size to fit the 128,000-byte inline and 512,000-byte sticker limits while preserving aspect ratio and transparency. The original stays on the device. The AppView may need time to index a new upload.
 
 Run `swift test` for fixtures, or `BLUEMOJI_LIVE=1 swift test` to include public AppView and image reads. Neither mode publishes data.
 
@@ -73,6 +73,20 @@ The development version requires Xcode 27 or later, Swift 6.4, Petrel 3.x starti
 ## API reference
 
 Read the [published API reference](https://joshlacal.github.io/BluemojiKit/). To build documentation for the development version locally, run `Scripts/build-docs-site.sh` on macOS with Xcode 27 or later. The site is written to `_site/`.
+
+## Formatting and git hooks
+
+Enable the repository pre-commit hook to run `swift format lint --strict` on staged Swift files before committing:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+To auto-format files locally using `.swift-format`:
+
+```bash
+swift format format --in-place Package.swift Sources Tests
+```
 
 ## License
 
