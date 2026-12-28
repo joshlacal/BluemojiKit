@@ -1,4 +1,3 @@
-import Foundation
 import Synchronization
 
 /// Caches short-lived reads and optional permanent failures. Custom URL sessions keep separate
@@ -55,8 +54,19 @@ actor BluemojiReadCache<Key: Hashable & Sendable, Value: Sendable> {
     }
   }
 
-  func value(for key: Key, load: @escaping @Sendable () async throws -> Value) async throws -> Value
-  {
+  nonisolated func value(
+    for key: Key, load: @escaping @Sendable () async throws -> Value
+  ) async throws -> Value {
+    try Task.checkCancellation()
+    if let cached = cachedResult(for: key) {
+      return try cached.get()
+    }
+    return try await loadOrCoalesce(for: key, load: load)
+  }
+
+  private func loadOrCoalesce(
+    for key: Key, load: @escaping @Sendable () async throws -> Value
+  ) async throws -> Value {
     try Task.checkCancellation()
     if let cached = cachedResult(for: key) {
       return try cached.get()
@@ -97,14 +107,14 @@ actor BluemojiReadCache<Key: Hashable & Sendable, Value: Sendable> {
       return
     }
     let pendingID = allocateID()
-    let task = Task {
+    let task = Task.detached(priority: Task.currentPriority) {
       let result: Result<Value, Error>
       do {
         result = .success(try await load())
       } catch {
         result = .failure(error)
       }
-      self.finish(for: key, pendingID: pendingID, result: result)
+      await self.finish(for: key, pendingID: pendingID, result: result)
     }
     pending[key] = Pending(id: pendingID, task: task, waiters: [waiterID: continuation])
   }

@@ -2,6 +2,7 @@ import Foundation
 import ImageIO
 import Petrel
 import PetrelBluemoji
+import Synchronization
 
 public struct BluemojiPage: Sendable {
   public let items: [BluemojiItem]
@@ -317,27 +318,187 @@ public struct BluemojiCatalog: Sendable {
     maximumBytes: Int,
     allowedContentTypes: Set<String>? = nil
   ) async throws -> Data {
+    try Task.checkCancellation()
+    guard maximumBytes >= 0 else { throw BluemojiError.tooLarge }
     let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-    let (bytes, response) = try await session.bytes(for: request)
-    guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-    if [400, 404, 410].contains(response.statusCode) { throw BluemojiError.unavailable }
-    guard response.statusCode == 200 else { throw URLError(.badServerResponse) }
-    if let allowedContentTypes {
-      guard
-        let mimeType = BluemojiMediaValidation.normalizedMIMEType(
-          response.value(forHTTPHeaderField: "Content-Type")),
-        allowedContentTypes.contains(mimeType)
-      else { throw BluemojiError.invalidImage }
+    let delegate = ChunkedDownloadDelegate(
+      maximumBytes: maximumBytes,
+      allowedContentTypes: allowedContentTypes)
+    let task = session.dataTask(with: request)
+    task.delegate = delegate
+
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        if delegate.start(continuation: continuation) {
+          task.resume()
+        } else {
+          task.cancel()
+          continuation.resume(throwing: CancellationError())
+        }
+      }
+    } onCancel: {
+      delegate.cancel()
+      task.cancel()
     }
-    guard response.expectedContentLength <= Int64(maximumBytes) else {
-      throw BluemojiError.tooLarge
+  }
+}
+
+private final class ChunkedDownloadDelegate: NSObject, URLSessionDataDelegate, Sendable {
+  private struct State: Sendable {
+    var data = Data()
+    var continuation: CheckedContinuation<Data, Error>?
+    var responseAccepted = false
+    var finished = false
+    var cancelled = false
+  }
+
+  private let maximumBytes: Int
+  private let allowedContentTypes: Set<String>?
+  private let state = Mutex(State())
+
+  init(maximumBytes: Int, allowedContentTypes: Set<String>?) {
+    self.maximumBytes = maximumBytes
+    self.allowedContentTypes = allowedContentTypes
+  }
+
+  func start(continuation: CheckedContinuation<Data, Error>) -> Bool {
+    state.withLock { state in
+      guard !state.cancelled, !state.finished else {
+        state.finished = true
+        return false
+      }
+      state.continuation = continuation
+      return true
     }
-    var data = Data(capacity: max(0, Int(response.expectedContentLength)))
-    for try await byte in bytes {
-      try Task.checkCancellation()
-      guard data.count < maximumBytes else { throw BluemojiError.tooLarge }
-      data.append(byte)
+  }
+
+  func cancel() {
+    let continuation = state.withLock { state -> CheckedContinuation<Data, Error>? in
+      state.cancelled = true
+      guard !state.finished else { return nil }
+      state.finished = true
+      state.data = Data()
+      let cont = state.continuation
+      state.continuation = nil
+      return cont
     }
-    return data
+    continuation?.resume(throwing: CancellationError())
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    dataTask: URLSessionDataTask,
+    didReceive response: URLResponse
+  ) async -> URLSession.ResponseDisposition {
+    let validationResult: Result<Int64, Error> = {
+      guard let response = response as? HTTPURLResponse else {
+        return .failure(URLError(.badServerResponse))
+      }
+      if [400, 404, 410].contains(response.statusCode) {
+        return .failure(BluemojiError.unavailable)
+      }
+      guard response.statusCode == 200 else {
+        return .failure(URLError(.badServerResponse))
+      }
+      if let allowedContentTypes {
+        guard
+          let mimeType = BluemojiMediaValidation.normalizedMIMEType(
+            response.value(forHTTPHeaderField: "Content-Type")),
+          allowedContentTypes.contains(mimeType)
+        else { return .failure(BluemojiError.invalidImage) }
+      }
+      guard response.expectedContentLength <= Int64(maximumBytes) else {
+        return .failure(BluemojiError.tooLarge)
+      }
+      return .success(response.expectedContentLength)
+    }()
+
+    let outcome = state.withLock {
+      state -> (URLSession.ResponseDisposition, CheckedContinuation<Data, Error>?, Error?) in
+      guard !state.finished, !state.cancelled else {
+        return (.cancel, nil, nil)
+      }
+      switch validationResult {
+      case .success(let expectedLength):
+        state.responseAccepted = true
+        if expectedLength > 0 {
+          state.data.reserveCapacity(min(Int(expectedLength), maximumBytes))
+        }
+        return (.allow, nil, nil)
+      case .failure(let error):
+        state.finished = true
+        state.data = Data()
+        let cont = state.continuation
+        state.continuation = nil
+        return (.cancel, cont, error)
+      }
+    }
+    if let continuation = outcome.1, let error = outcome.2 {
+      continuation.resume(throwing: error)
+    }
+    return outcome.0
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    dataTask: URLSessionDataTask,
+    didReceive data: Data
+  ) {
+    let outcome = state.withLock { state -> (Bool, CheckedContinuation<Data, Error>?, Error?) in
+      guard !state.finished, !state.cancelled else {
+        return (true, nil, nil)
+      }
+      guard state.responseAccepted else {
+        state.finished = true
+        state.data = Data()
+        let cont = state.continuation
+        state.continuation = nil
+        return (true, cont, URLError(.badServerResponse))
+      }
+      if data.count > maximumBytes - state.data.count {
+        state.finished = true
+        state.data = Data()
+        let cont = state.continuation
+        state.continuation = nil
+        return (true, cont, BluemojiError.tooLarge)
+      }
+      state.data.append(data)
+      return (false, nil, nil)
+    }
+    if outcome.0 {
+      dataTask.cancel()
+    }
+    if let continuation = outcome.1, let error = outcome.2 {
+      continuation.resume(throwing: error)
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    didCompleteWithError error: Error?
+  ) {
+    let outcome = state.withLock {
+      state -> (CheckedContinuation<Data, Error>?, Result<Data, Error>)? in
+      guard !state.finished else { return nil }
+      state.finished = true
+      let cont = state.continuation
+      state.continuation = nil
+      let result: Result<Data, Error>
+      if state.cancelled {
+        result = .failure(CancellationError())
+      } else if let error {
+        result = .failure(error)
+      } else if !state.responseAccepted {
+        result = .failure(URLError(.badServerResponse))
+      } else {
+        result = .success(state.data)
+      }
+      state.data = Data()
+      return (cont, result)
+    }
+    if let (continuation, result) = outcome {
+      continuation?.resume(with: result)
+    }
   }
 }
