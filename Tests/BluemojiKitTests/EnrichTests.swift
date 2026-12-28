@@ -596,22 +596,59 @@ struct EnrichTests {
 
   @Test("oversized verify response fails gracefully and keeps the alias text")
   func oversizedVerifyResponse() async {
+    #expect(BluemojiRenderer.maximumVerificationBytes == 65_536)
     let validJSON = Self.getItemJSON(adult: false)
     let padding = Data(
       repeating: UInt8(ascii: " "),
       count: BluemojiRenderer.maximumVerificationBytes - validJSON.count + 1)
     let oversized = validJSON + padding
+    #expect(oversized.count == 65_537)
     StubURLProtocol.handler = { url in
       if url.path.contains("getItem") { return (200, oversized) }
       Issue.record("Unexpected raster fetch after oversized verify")
       return (404, Data())
     }
     let renderer = BluemojiRenderer(session: Self.session())
-    let verified = await renderer.verify(did: Self.did, name: ":test1:")
-    #expect(verified == nil)
     let out = await renderer.enrich(
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
     #expect(String(out.characters) == "hi :test1:")
+    let cached = renderer.enrichCached(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(!cached.isComplete)
+    #expect(String(cached.attributedString.characters) == "hi :test1:")
+    let verified = await renderer.verify(did: Self.did, name: ":test1:")
+    #expect(verified == nil)
+  }
+
+  @Test("omitted item-view DID fails verification and keeps the alias text")
+  func omittedItemViewDIDFallsBackToAlias() async throws {
+    let source = String(decoding: Self.getItemJSON(adult: false), as: UTF8.self)
+    let withoutDID = source.replacingOccurrences(of: #""did":"\#(Self.did)","#, with: "")
+    #expect(withoutDID != source)
+    let payload = Data(withoutDID.utf8)
+
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, payload) }
+      Issue.record("Unexpected raster fetch after omitted item-view DID")
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let out = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(String(out.characters) == "hi :test1:")
+    let cached = renderer.enrichCached(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()], allowAdult: false)
+    #expect(!cached.isComplete)
+    #expect(String(cached.attributedString.characters) == "hi :test1:")
+    #expect(await renderer.verify(did: Self.did, name: ":test1:") == nil)
+
+    // Even when a catalog lookup warms the shared record cache with a URI-derived DID,
+    // verified and cached verified lookups still require a concrete item-view DID.
+    let catalog = BluemojiCatalog(session: Self.session())
+    let item = try await catalog.item(did: Self.did, name: ":test1:")
+    #expect(item.did == Self.did)
+    #expect(catalog.cachedVerifiedItem(did: Self.did, name: ":test1:") == nil)
+    #expect(await catalog.verify(did: Self.did, name: ":test1:") == nil)
   }
 
   @Test("renderer verification sends reloadIgnoringLocalCacheData")

@@ -42,7 +42,7 @@ public actor BluemojiRenderer {
     let run: AttributedString
   }
 
-  static let maximumVerificationBytes = BluemojiCatalog.maximumMetadataBytes
+  static let maximumVerificationBytes = BluemojiCatalog.maximumVerificationBytes
   static let maximumClaimsPerPost = 32
   static let enrichBatchSize = 4
 

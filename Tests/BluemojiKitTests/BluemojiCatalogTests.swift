@@ -79,6 +79,13 @@ struct BluemojiCatalogTests {
     switch url.lastPathComponent {
     case "blue.moji.collection.searchItems":
       guard query("q") == "a+b&c %2B", query("cursor") == "n+2=" else { break }
+      if url.host == "large-list.test" {
+        let base = Data("{\"items\":[\(fixture)]}".utf8)
+        let padding = Data(
+          repeating: UInt8(ascii: " "),
+          count: BluemojiCatalog.maximumVerificationBytes - base.count + 1)
+        return (200, base + padding, nil)
+      }
       let adult = fixture.replacingOccurrences(of: "false", with: "true")
         .replacingOccurrences(of: "test1", with: "sensitive")
       let other = fixture.replacingOccurrences(of: did, with: "did:plc:4prkargawaafljpw576fztej")
@@ -92,6 +99,13 @@ struct BluemojiCatalogTests {
     case "blue.moji.collection.listCollection":
       guard query("repo") == did, query("reverse") == "true", query("cursor") == "n+2=" else {
         break
+      }
+      if url.host == "large-list.test" {
+        let base = Data("{\"items\":[\(fixture)]}".utf8)
+        let padding = Data(
+          repeating: UInt8(ascii: " "),
+          count: BluemojiCatalog.maximumVerificationBytes - base.count + 1)
+        return (200, base + padding, nil)
       }
       return (200, Data("{\"items\":[\(fixture)]}".utf8), nil)
     case "blue.moji.collection.getItem":
@@ -1048,5 +1062,15 @@ struct BluemojiCatalogTests {
       uri: ATProtocolURI(uriString: "at://\(Self.did)/app.bsky.feed.post/test1"),
       cid: CIDString(cidString: Self.cid))
     #expect(!wrongCollection.isValidBluemojiItem(for: Self.did))
+  }
+
+  @Test func listEndpointsPreserveLargerMetadataBudget() async throws {
+    #expect(BluemojiCatalog.maximumMetadataBytes == 2_000_000)
+    #expect(BluemojiCatalog.maximumVerificationBytes == 65_536)
+    let client = catalog(host: "large-list.test")
+    let searchPage = try await client.search(query: "a+b&c %2B", cursor: "n+2=")
+    #expect(searchPage.items.map(\.name) == [":test1:"])
+    let collectionPage = try await client.collection(repo: Self.did, cursor: "n+2=")
+    #expect(collectionPage.items.map(\.name) == [":test1:"])
   }
 }

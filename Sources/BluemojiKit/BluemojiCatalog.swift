@@ -43,6 +43,7 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
 /// Public, unauthenticated AppView reads. Writes go directly to the account's PDS.
 public struct BluemojiCatalog: Sendable {
   static let maximumMetadataBytes = 2_000_000
+  static let maximumVerificationBytes = 65_536
 
   let configuration: BluemojiConfiguration
   let session: URLSession
@@ -61,9 +62,14 @@ public struct BluemojiCatalog: Sendable {
     let key: String
   }
 
+  private struct ResolvedRecord: Sendable {
+    let item: BluemojiItem
+    let hasConcreteDID: Bool
+  }
+
   private struct Caches: Sendable {
     static let shared = Caches()
-    let records: BluemojiReadCache<Lookup, BluemojiItem>
+    let records: BluemojiReadCache<Lookup, ResolvedRecord>
     let assets: BluemojiReadCache<URL, Data>
 
     init(recordCacheLimit: Int = 128, recordLifetime: Duration = .seconds(30)) {
@@ -201,7 +207,9 @@ public struct BluemojiCatalog: Sendable {
       return nil
     }
     let key = record?.uri.recordKey ?? name
-    guard let item = try? await resolve(did: did, name: name, key: key, allowAdult: true),
+    guard
+      let item = try? await resolve(
+        did: did, name: name, key: key, allowAdult: true, requireConcreteDID: true),
       record == nil || (record?.uri == item.reference.uri && record?.cid == item.reference.cid)
     else { return nil }
     return item.verifiedItem
@@ -215,27 +223,35 @@ public struct BluemojiCatalog: Sendable {
     }
     let lookup = Lookup(
       host: configuration.host, did: did, name: name, key: record?.uri.recordKey ?? name)
-    guard let item = caches.records.cachedValue(for: lookup),
-      record == nil || (record?.uri == item.reference.uri && record?.cid == item.reference.cid)
+    guard let resolved = caches.records.cachedValue(for: lookup),
+      resolved.hasConcreteDID,
+      record == nil
+        || (record?.uri == resolved.item.reference.uri
+          && record?.cid == resolved.item.reference.cid)
     else { return nil }
-    return item.verifiedItem
+    return resolved.item.verifiedItem
   }
 
   private func resolve(
-    did: String, name: String, key: String, allowAdult: Bool
+    did: String, name: String, key: String, allowAdult: Bool, requireConcreteDID: Bool = false
   ) async throws -> BluemojiItem {
     let lookup = Lookup(host: configuration.host, did: did, name: name, key: key)
-    let item = try await caches.records.value(for: lookup) {
+    let resolved = try await caches.records.value(for: lookup) {
       let output: BlueMojiCollectionGetItem.Output = try await read(
         BlueMojiCollectionGetItem.typeIdentifier,
-        ["repo": did, "name": Self.lookupName(name, key: key)])
-      guard let item = BluemojiItem(output.item, host: configuration.host),
+        ["repo": did, "name": Self.lookupName(name, key: key)],
+        maximumBytes: Self.maximumVerificationBytes)
+      let hasConcreteDID = output.item.did != nil
+      guard !requireConcreteDID || hasConcreteDID,
+        let item = BluemojiItem(output.item, host: configuration.host),
         output.uri == item.reference.uri, item.did == did, item.name == name
       else { throw BluemojiError.unavailable }
-      return item
+      return ResolvedRecord(item: item, hasConcreteDID: hasConcreteDID)
     }
-    guard allowAdult || !item.adultOnly else { throw BluemojiError.unavailable }
-    return item
+    guard !requireConcreteDID || resolved.hasConcreteDID,
+      allowAdult || !resolved.item.adultOnly
+    else { throw BluemojiError.unavailable }
+    return resolved.item
   }
 
   /// Fetch only media from the verified source. A labeled AppView projection
@@ -323,9 +339,13 @@ public struct BluemojiCatalog: Sendable {
     return data
   }
 
-  private func read<T: Decodable>(_ method: String, _ params: [String: String?]) async throws -> T {
+  private func read<T: Decodable>(
+    _ method: String,
+    _ params: [String: String?],
+    maximumBytes: Int = Self.maximumMetadataBytes
+  ) async throws -> T {
     let url = try configuration.requestURL(method, params)
-    let data = try await download(url, maximumBytes: Self.maximumMetadataBytes)
+    let data = try await download(url, maximumBytes: maximumBytes)
     return try JSONDecoder().decode(T.self, from: data)
   }
 
