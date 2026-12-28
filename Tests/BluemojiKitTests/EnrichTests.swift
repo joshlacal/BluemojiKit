@@ -114,15 +114,15 @@ struct EnrichTests {
       extras += ",\"fallbackText\":\"\(fallbackText)\""
     }
     return """
-    {"uri":"at://\(did)/blue.moji.collection.item/test1","item":{"$type":"blue.moji.collection.item#itemView","uri":"at://\(did)/blue.moji.collection.item/test1","cid":"bafyreigcbejsa3332dexqnqg5t5nx5d46g57u2nndfotuiwjsq3hvsmkfa","did":"\(did)","name":":test1:","alt":"test1","createdAt":"2026-07-08T19:13:10.369Z","formats":{"$type":"blue.moji.collection.item#formats_v1","png_128":{"ref":{"$link":"\(cid)"},"size":21278,"$type":"blob","mimeType":"image/png"}},"adultOnly":\(adult)\(extras)}}
-    """.data(using: .utf8)!
+      {"uri":"at://\(did)/blue.moji.collection.item/test1","item":{"$type":"blue.moji.collection.item#itemView","uri":"at://\(did)/blue.moji.collection.item/test1","cid":"bafyreigcbejsa3332dexqnqg5t5nx5d46g57u2nndfotuiwjsq3hvsmkfa","did":"\(did)","name":":test1:","alt":"test1","createdAt":"2026-07-08T19:13:10.369Z","formats":{"$type":"blue.moji.collection.item#formats_v1","png_128":{"ref":{"$link":"\(cid)"},"size":21278,"$type":"blob","mimeType":"image/png"}},"adultOnly":\(adult)\(extras)}}
+      """.data(using: .utf8)!
   }
 
   static func labelJSON(_ val: String, neg: Bool = false) -> String {
     let negField = neg ? ",\"neg\":true" : ""
     return """
-    {"src":"\(did)","uri":"at://\(did)/blue.moji.collection.item/test1","val":"\(val)","cts":"2026-07-08T19:13:10.369Z"\(negField)}
-    """
+      {"src":"\(did)","uri":"at://\(did)/blue.moji.collection.item/test1","val":"\(val)","cts":"2026-07-08T19:13:10.369Z"\(negField)}
+      """
   }
 
   static func samplePNG() -> Data { samplePNGData }
@@ -574,7 +574,8 @@ struct EnrichTests {
       AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()],
       policy: .default(allowAdult: false))
     #expect(String(result.attributedString.characters) == "hi \u{FFFC}")
-    if case .rendered = result.outcomes.first?.status {} else {
+    if case .rendered = result.outcomes.first?.status {
+    } else {
       Issue.record("Expected rendered outcome when label is negated")
     }
   }
