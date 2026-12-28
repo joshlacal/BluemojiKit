@@ -1,3 +1,4 @@
+import Synchronization
 import Testing
 
 @testable import BluemojiKit
@@ -155,5 +156,24 @@ struct BoundedCacheTests {
 
     // Releasing the cache itself should not leak remaining nodes via retain cycles.
     #expect(secondRef == nil)
+  }
+
+  @Test func noncopyableCacheOperatesUnderMutex() {
+    let lockedCache = Mutex(BoundedCache<String, Int>(limit: 2))
+
+    lockedCache.withLock { cache in
+      cache.set(1, forKey: "a")
+      cache.set(2, forKey: "b")
+    }
+
+    // Touch "a" through the mutex so "b" becomes the LRU entry.
+    let aValue = lockedCache.withLock { $0.value(forKey: "a") }
+    #expect(aValue == 1)
+
+    lockedCache.withLock { $0.set(3, forKey: "c") }
+
+    #expect(lockedCache.withLock { $0.value(forKey: "b") } == nil)
+    #expect(lockedCache.withLock { $0.value(forKey: "a") } == 1)
+    #expect(lockedCache.withLock { $0.value(forKey: "c") } == 3)
   }
 }

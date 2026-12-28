@@ -1,7 +1,7 @@
 /// A size-bounded cache with O(1) LRU eviction — keeps memory bounded across a
-/// long app session while retaining hot entries. Not thread-safe on its own;
-/// use only from an actor or mutex.
-struct BoundedCache<Key: Hashable, Value> {
+/// long app session while retaining hot entries. Noncopyable and not thread-safe
+/// on its own; use only from an actor or mutex.
+struct BoundedCache<Key: Hashable, Value>: ~Copyable {
   private final class Node {
     let key: Key
     var value: Value
