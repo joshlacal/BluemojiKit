@@ -22,6 +22,14 @@ public struct BluemojiConfiguration: Sendable {
     return host
   }
 
+  func assetURL(did: String, cid: String) throws -> URL {
+    let baseHost = try validatedHost()
+    guard let url = BluemojiMediaValidation.assetURL(host: baseHost, did: did, cid: cid) else {
+      throw BluemojiError.unavailable
+    }
+    return url
+  }
+
   func requestURL(_ method: String, _ parameters: [String: String?]) throws -> URL {
     let baseHost = try validatedHost()
     let endpoint = baseHost.appending(path: "xrpc").appending(component: method)

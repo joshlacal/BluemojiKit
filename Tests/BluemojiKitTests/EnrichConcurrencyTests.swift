@@ -9,8 +9,8 @@ import UniformTypeIdentifiers
 extension EnrichTests {
   @Test("cached lookups complete while an uncached glyph forge is blocked")
   func cachedLookupsCompleteWhileUncachedForgeBlocks() async throws {
-    let png2 = Self.sampleImage(type: .png, red: 0.9, green: 0.5, blue: 0.1)
-    let cid2 = Self.rawSHA256CID(for: png2)
+    let png2 = TestFixtures.sampleImage(type: .png, red: 0.9, green: 0.5, blue: 0.1)
+    let cid2 = TestFixtures.rawSHA256CID(for: png2)
     StubURLProtocol.handler = { url in
       if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
       if url.path.contains(cid2) { return (200, png2) }
@@ -73,10 +73,10 @@ extension EnrichTests {
 
   @Test("multiple uncached glyph forges execute concurrently")
   func uncachedGlyphForgesRunConcurrently() async throws {
-    let pngA = Self.sampleImage(type: .png, red: 0.2, green: 0.8, blue: 0.2)
-    let cidA = Self.rawSHA256CID(for: pngA)
-    let pngB = Self.sampleImage(type: .png, red: 0.8, green: 0.2, blue: 0.8)
-    let cidB = Self.rawSHA256CID(for: pngB)
+    let pngA = TestFixtures.sampleImage(type: .png, red: 0.2, green: 0.8, blue: 0.2)
+    let cidA = TestFixtures.rawSHA256CID(for: pngA)
+    let pngB = TestFixtures.sampleImage(type: .png, red: 0.8, green: 0.2, blue: 0.8)
+    let cidB = TestFixtures.rawSHA256CID(for: pngB)
     StubURLProtocol.handler = { url in
       if url.path.contains(cidA) { return (200, pngA) }
       if url.path.contains(cidB) { return (200, pngB) }
