@@ -11,7 +11,7 @@ let package = Package(
     // revision with a version requirement before tagging BluemojiKit.
     .package(
       url: "https://github.com/joshlacal/PetrelBluemoji.git",
-      revision: "9b7d0056afffdb617ebf504b6416ca2c1c8bb687"),
+      revision: "e7a88daf2ffdea8bde8e713b32fc1ad58ccc1518"),
     .package(url: "https://github.com/joshlacal/AdaptiveGlyphKit.git", from: "0.1.0"),
   ],
   targets: [
