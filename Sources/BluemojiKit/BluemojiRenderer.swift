@@ -380,22 +380,45 @@ public actor BluemojiRenderer {
     in text: String,
     facets: [AppBskyRichtextFacet]
   ) -> [ValidatedClaim] where S.Element == BluemojiClaim {
+    let sortedClaims = claims.sorted {
+      ($0.byteStart, $0.byteEnd) < ($1.byteStart, $1.byteEnd)
+    }
+    let utf8 = text.utf8
+    let utf8End = utf8.endIndex
+    var utf8Index = utf8.startIndex
+    var utf8Offset = 0
+    var charIndex = text.startIndex
+    var charOffset = 0
+
+    func advance(to targetByteOffset: Int) -> (index: String.Index, offset: Int)? {
+      guard targetByteOffset >= utf8Offset,
+        let nextUTF8 = utf8.index(
+          utf8Index, offsetBy: targetByteOffset - utf8Offset, limitedBy: utf8End),
+        let nextChar = nextUTF8.samePosition(in: text)
+      else { return nil }
+      charOffset += text.distance(from: charIndex, to: nextChar)
+      charIndex = nextChar
+      utf8Index = nextUTF8
+      utf8Offset = targetByteOffset
+      return (nextChar, charOffset)
+    }
+
     var validated: [ValidatedClaim] = []
-    for claim in claims {
-      guard let cStart = characterOffset(claim.byteStart, in: text),
-        let cEnd = characterOffset(claim.byteEnd, in: text), cStart < cEnd,
-        let uStart = text.utf8.index(
-          text.utf8.startIndex, offsetBy: claim.byteStart, limitedBy: text.utf8.endIndex),
-        let uEnd = text.utf8.index(
-          text.utf8.startIndex, offsetBy: claim.byteEnd, limitedBy: text.utf8.endIndex),
-        matchesAliasSpan(text[uStart..<uEnd], claimName: claim.name),
+    for claim in sortedClaims {
+      guard claim.byteStart >= utf8Offset,
+        claim.byteStart < claim.byteEnd,
         facets.lazy.filter({
           $0.index.byteStart < claim.byteEnd && $0.index.byteEnd > claim.byteStart
         })
         .prefix(2).count == 1
       else { continue }
+      guard let start = advance(to: claim.byteStart),
+        let end = advance(to: claim.byteEnd),
+        start.offset < end.offset,
+        matchesAliasSpan(text[start.index..<end.index], claimName: claim.name)
+      else { continue }
       let key = ItemKey(did: claim.did, name: claim.name, record: claim.record)
-      validated.append(ValidatedClaim(key: key, charStart: cStart, charEnd: cEnd))
+      validated.append(ValidatedClaim(key: key, charStart: start.offset, charEnd: end.offset))
     }
     return validated
   }
@@ -404,29 +427,44 @@ public actor BluemojiRenderer {
     -> AttributedString
   {
     guard !replacements.isEmpty else { return base }
-    // Apply highest-offset-first so earlier character offsets stay valid.
-    var enriched = base
-    for r in replacements.sorted(by: { $0.charStart > $1.charStart }) {
-      let count = enriched.characters.count
-      guard r.charStart >= 0, r.charStart < r.charEnd, r.charEnd <= count else { continue }
-      let s = enriched.index(enriched.startIndex, offsetByCharacters: r.charStart)
-      let e = enriched.index(enriched.startIndex, offsetByCharacters: r.charEnd)
-      var run = r.run
-      if let inherited = enriched[s..<e].runs.first?.attributes {
+    let sorted = replacements.sorted {
+      ($0.charStart, $0.charEnd) < ($1.charStart, $1.charEnd)
+    }
+    let characters = base.characters
+    let endIndex = characters.endIndex
+    var result = AttributedString()
+    var cursorIndex = characters.startIndex
+    var cursorOffset = 0
+    var appliedAny = false
+
+    for replacement in sorted {
+      guard replacement.charStart >= cursorOffset,
+        replacement.charStart < replacement.charEnd,
+        let start = characters.index(
+          cursorIndex, offsetBy: replacement.charStart - cursorOffset, limitedBy: endIndex),
+        let end = characters.index(
+          start, offsetBy: replacement.charEnd - replacement.charStart, limitedBy: endIndex)
+      else { continue }
+
+      if cursorIndex < start {
+        result.append(base[cursorIndex..<start])
+      }
+
+      var run = replacement.run
+      if let inherited = base[start..<end].runs.first?.attributes {
         run.mergeAttributes(inherited, mergePolicy: .keepCurrent)
       }
-      enriched.replaceSubrange(s..<e, with: run)
-    }
-    return enriched
-  }
+      result.append(run)
 
-  /// UTF-8 byte offset in `text` → character offset (for `AttributedString` indexing).
-  static func characterOffset(_ byteOffset: Int, in text: String) -> Int? {
-    guard byteOffset >= 0,
-      let u = text.utf8.index(
-        text.utf8.startIndex, offsetBy: byteOffset, limitedBy: text.utf8.endIndex),
-      let c = u.samePosition(in: text)
-    else { return nil }
-    return text.distance(from: text.startIndex, to: c)
+      cursorIndex = end
+      cursorOffset = replacement.charEnd
+      appliedAny = true
+    }
+
+    guard appliedAny else { return base }
+    if cursorIndex < endIndex {
+      result.append(base[cursorIndex..<endIndex])
+    }
+    return result
   }
 }
