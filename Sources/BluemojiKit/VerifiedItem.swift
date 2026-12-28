@@ -1,5 +1,3 @@
-import Foundation
-
 /// A `blue.moji.collection.item` as returned by the AppView's verified
 /// `getItem` read — the trust anchor for rendering. Never construct this from a
 /// self-attested facet; only from ``BluemojiRenderer`` verification.
@@ -12,6 +10,6 @@ public struct VerifiedItem: Sendable, Equatable {
   public let webp128CID: String?
   public let animated128CID: String?
 
-  /// Preferred inline blob CID (PNG first — simplest to decode).
-  public var inlineCID: String? { png128CID ?? webp128CID ?? animated128CID }
+  /// Preferred inline blob CID (WebP first, falling back to PNG then animated).
+  public var inlineCID: String? { webp128CID ?? png128CID ?? animated128CID }
 }

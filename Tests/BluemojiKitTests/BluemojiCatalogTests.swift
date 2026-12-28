@@ -59,6 +59,127 @@ private final class RedirectProtocol: URLProtocol {
   override func stopLoading() {}
 }
 
+private final class ChunkedDownloadProtocol: URLProtocol {
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    switch url.path {
+    case "/chunked-png":
+      let payload = EnrichTests.samplePNG()
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      let chunkSize = max(1, payload.count / 4)
+      for start in stride(from: 0, to: payload.count, by: chunkSize) {
+        let end = min(start + chunkSize, payload.count)
+        client?.urlProtocol(self, didLoad: payload.subdata(in: start..<end))
+      }
+      client?.urlProtocolDidFinishLoading(self)
+    case "/exact-limit":
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "application/octet-stream"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: Data(repeating: 0xAA, count: 64))
+      client?.urlProtocol(self, didLoad: Data(repeating: 0xBB, count: 64))
+      client?.urlProtocolDidFinishLoading(self)
+    case "/oversize-header":
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "image/png", "Content-Length": "1024"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: Data(repeating: 0x01, count: 64))
+      client?.urlProtocolDidFinishLoading(self)
+    case "/oversize-chunks":
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: Data(repeating: 0x01, count: 60))
+      client?.urlProtocol(self, didLoad: Data(repeating: 0x02, count: 60))
+      client?.urlProtocol(self, didLoad: Data(repeating: 0x03, count: 60))
+      client?.urlProtocolDidFinishLoading(self)
+    case "/status-400":
+      let response = HTTPURLResponse(
+        url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+    case "/status-404":
+      let response = HTTPURLResponse(
+        url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+    case "/status-410":
+      let response = HTTPURLResponse(
+        url: url, statusCode: 410, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+    case "/status-500":
+      let response = HTTPURLResponse(
+        url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+    case "/bad-mime":
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "text/html; charset=utf-8"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: Data("<html></html>".utf8))
+      client?.urlProtocolDidFinishLoading(self)
+    case "/no-response":
+      client?.urlProtocolDidFinishLoading(self)
+    case "/data-without-response":
+      client?.urlProtocol(self, didLoad: Data("orphan".utf8))
+      client?.urlProtocolDidFinishLoading(self)
+    case "/non-http-response":
+      let response = URLResponse(
+        url: url, mimeType: "application/octet-stream", expectedContentLength: 0,
+        textEncodingName: nil)
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+    default:
+      let response = HTTPURLResponse(
+        url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+    }
+  }
+
+  override func stopLoading() {}
+}
+
+private final class HoldChunkedDownloadProtocol: URLProtocol {
+  static let started = Mutex(0)
+  static let stopped = Mutex(0)
+
+  static func reset() {
+    started.withLock { $0 = 0 }
+    stopped.withLock { $0 = 0 }
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    Self.started.withLock { $0 += 1 }
+  }
+
+  override func stopLoading() {
+    Self.stopped.withLock { $0 += 1 }
+  }
+}
+
 @Suite("Public catalog and authenticated publishing")
 struct BluemojiCatalogTests {
   static let did = EnrichTests.did
@@ -514,7 +635,7 @@ struct BluemojiCatalogTests {
   }
 
   @Test func adaptiveStepDownRespectsFloorAndThrowsTooLarge() throws {
-    let space = CGColorSpaceCreateDeviceRGB()
+    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
     let canvas = try #require(
       CGContext(
@@ -624,7 +745,7 @@ struct BluemojiCatalogTests {
   @Test func detailedPhoto() async throws {
     // An incompressible photo with a transparent left edge. At 512×448 even
     // its RGB samples alone exceed the sticker budget.
-    let space = CGColorSpaceCreateDeviceRGB()
+    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
     let canvas = try #require(
       CGContext(
@@ -749,10 +870,11 @@ struct BluemojiCatalogTests {
   }
 
   private static func makeSampleTIFF() throws -> Data {
+    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let ctx = try #require(
       CGContext(
         data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(),
+        space: space,
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
     ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.3, alpha: 1))
     ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
@@ -1076,6 +1198,114 @@ struct BluemojiCatalogTests {
       }
       await #expect(throws: BluemojiError.unavailable) {
         try await client.imageData(for: tamperedItem, sticker: true)
+      }
+    }
+  }
+
+  @Test func chunkedDownloadStreamsAndEnforcesSizeLimit() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ChunkedDownloadProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://chunked.test")!),
+      session: session)
+
+    let png = EnrichTests.samplePNG()
+    let downloadedPNG = try await client.download(
+      URL(string: "https://chunked.test/chunked-png")!,
+      maximumBytes: png.count,
+      allowedContentTypes: BluemojiMediaValidation.allowedRasterContentTypes)
+    #expect(downloadedPNG == png)
+
+    let exact = try await client.download(
+      URL(string: "https://chunked.test/exact-limit")!,
+      maximumBytes: 128)
+    #expect(exact.count == 128)
+
+    await #expect(throws: BluemojiError.tooLarge) {
+      try await client.download(
+        URL(string: "https://chunked.test/oversize-header")!,
+        maximumBytes: 100)
+    }
+    await #expect(throws: BluemojiError.tooLarge) {
+      try await client.download(
+        URL(string: "https://chunked.test/oversize-chunks")!,
+        maximumBytes: 100)
+    }
+
+    for statusPath in ["/status-400", "/status-404", "/status-410"] {
+      await #expect(throws: BluemojiError.unavailable) {
+        try await client.download(
+          URL(string: "https://chunked.test\(statusPath)")!,
+          maximumBytes: 1024)
+      }
+    }
+    await #expect(throws: URLError.self) {
+      try await client.download(
+        URL(string: "https://chunked.test/status-500")!,
+        maximumBytes: 1024)
+    }
+    await #expect(throws: BluemojiError.invalidImage) {
+      try await client.download(
+        URL(string: "https://chunked.test/bad-mime")!,
+        maximumBytes: 1024,
+        allowedContentTypes: BluemojiMediaValidation.allowedRasterContentTypes)
+    }
+  }
+
+  @Test func chunkedDownloadCancelsInFlightTask() async throws {
+    HoldChunkedDownloadProtocol.reset()
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [HoldChunkedDownloadProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+      session.invalidateAndCancel()
+      HoldChunkedDownloadProtocol.reset()
+    }
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://chunked.test")!),
+      session: session)
+
+    let downloadTask = Task {
+      try await client.download(
+        URL(string: "https://chunked.test/hold")!,
+        maximumBytes: 1024,
+        allowedContentTypes: BluemojiMediaValidation.allowedRasterContentTypes)
+    }
+    while HoldChunkedDownloadProtocol.started.withLock({ $0 }) == 0 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+
+    downloadTask.cancel()
+    await #expect(throws: CancellationError.self) {
+      _ = try await downloadTask.value
+    }
+
+    var attempts = 0
+    while HoldChunkedDownloadProtocol.stopped.withLock({ $0 }) == 0, attempts < 200 {
+      try await Task.sleep(for: .milliseconds(5))
+      attempts += 1
+    }
+    #expect(HoldChunkedDownloadProtocol.stopped.withLock { $0 } >= 1)
+  }
+
+  @Test func chunkedDownloadRejectsCompletionWithoutAcceptedResponse() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ChunkedDownloadProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://chunked.test")!),
+      session: session)
+
+    for path in ["/no-response", "/data-without-response", "/non-http-response"] {
+      await #expect {
+        _ = try await client.download(
+          URL(string: "https://chunked.test\(path)")!,
+          maximumBytes: 1024)
+      } throws: { error in
+        (error as? URLError)?.code == .badServerResponse
       }
     }
   }
