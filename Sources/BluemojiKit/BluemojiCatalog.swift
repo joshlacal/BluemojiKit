@@ -314,6 +314,7 @@ private final class ChunkedDownloadDelegate: NSObject, URLSessionDataDelegate, S
   private struct State: Sendable {
     var data = Data()
     var continuation: CheckedContinuation<Data, Error>?
+    var responseAccepted = false
     var finished = false
     var cancelled = false
   }
@@ -386,6 +387,7 @@ private final class ChunkedDownloadDelegate: NSObject, URLSessionDataDelegate, S
       }
       switch validationResult {
       case .success(let expectedLength):
+        state.responseAccepted = true
         if expectedLength > 0 {
           state.data.reserveCapacity(min(Int(expectedLength), maximumBytes))
         }
@@ -409,24 +411,33 @@ private final class ChunkedDownloadDelegate: NSObject, URLSessionDataDelegate, S
     dataTask: URLSessionDataTask,
     didReceive data: Data
   ) {
-    let outcome = state.withLock { state -> (Bool, CheckedContinuation<Data, Error>?) in
+    let outcome = state.withLock { state -> (Bool, CheckedContinuation<Data, Error>?, Error?) in
       guard !state.finished, !state.cancelled else {
-        return (true, nil)
+        return (true, nil, nil)
+      }
+      guard state.responseAccepted else {
+        state.finished = true
+        state.data = Data()
+        let cont = state.continuation
+        state.continuation = nil
+        return (true, cont, URLError(.badServerResponse))
       }
       if data.count > maximumBytes - state.data.count {
         state.finished = true
         state.data = Data()
         let cont = state.continuation
         state.continuation = nil
-        return (true, cont)
+        return (true, cont, BluemojiError.tooLarge)
       }
       state.data.append(data)
-      return (false, nil)
+      return (false, nil, nil)
     }
     if outcome.0 {
       dataTask.cancel()
     }
-    outcome.1?.resume(throwing: BluemojiError.tooLarge)
+    if let continuation = outcome.1, let error = outcome.2 {
+      continuation.resume(throwing: error)
+    }
   }
 
   func urlSession(
@@ -445,6 +456,8 @@ private final class ChunkedDownloadDelegate: NSObject, URLSessionDataDelegate, S
         result = .failure(CancellationError())
       } else if let error {
         result = .failure(error)
+      } else if !state.responseAccepted {
+        result = .failure(URLError(.badServerResponse))
       } else {
         result = .success(state.data)
       }

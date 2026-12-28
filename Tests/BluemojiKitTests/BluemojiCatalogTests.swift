@@ -130,6 +130,17 @@ private final class ChunkedDownloadProtocol: URLProtocol {
       client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
       client?.urlProtocol(self, didLoad: Data("<html></html>".utf8))
       client?.urlProtocolDidFinishLoading(self)
+    case "/no-response":
+      client?.urlProtocolDidFinishLoading(self)
+    case "/data-without-response":
+      client?.urlProtocol(self, didLoad: Data("orphan".utf8))
+      client?.urlProtocolDidFinishLoading(self)
+    case "/non-http-response":
+      let response = URLResponse(
+        url: url, mimeType: "application/octet-stream", expectedContentLength: 0,
+        textEncodingName: nil)
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
     default:
       let response = HTTPURLResponse(
         url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -1276,5 +1287,25 @@ struct BluemojiCatalogTests {
       attempts += 1
     }
     #expect(HoldChunkedDownloadProtocol.stopped.withLock { $0 } >= 1)
+  }
+
+  @Test func chunkedDownloadRejectsCompletionWithoutAcceptedResponse() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ChunkedDownloadProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://chunked.test")!),
+      session: session)
+
+    for path in ["/no-response", "/data-without-response", "/non-http-response"] {
+      await #expect {
+        _ = try await client.download(
+          URL(string: "https://chunked.test\(path)")!,
+          maximumBytes: 1024)
+      } throws: { error in
+        (error as? URLError)?.code == .badServerResponse
+      }
+    }
   }
 }
