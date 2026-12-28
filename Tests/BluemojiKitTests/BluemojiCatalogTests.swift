@@ -497,7 +497,7 @@ struct BluemojiCatalogTests {
   }
 
   @Test func adaptiveStepDownRespectsFloorAndThrowsTooLarge() throws {
-    let space = CGColorSpaceCreateDeviceRGB()
+    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
     let canvas = try #require(
       CGContext(
@@ -607,7 +607,7 @@ struct BluemojiCatalogTests {
   @Test func detailedPhoto() async throws {
     // An incompressible photo with a transparent left edge. At 512×448 even
     // its RGB samples alone exceed the sticker budget.
-    let space = CGColorSpaceCreateDeviceRGB()
+    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
     let canvas = try #require(
       CGContext(

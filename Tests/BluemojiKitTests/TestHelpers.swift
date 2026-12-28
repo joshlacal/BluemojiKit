@@ -89,7 +89,7 @@ enum TestFixtures {
     let alphaInfo: CGImageAlphaInfo = type == .jpeg ? .noneSkipLast : .premultipliedLast
     let ctx = CGContext(
       data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: alphaInfo.rawValue)!
+      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: alphaInfo.rawValue)!
     ctx.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: 1))
     let inset: CGFloat = width > 16 && height > 16 ? 8 : 0
     ctx.fillEllipse(
