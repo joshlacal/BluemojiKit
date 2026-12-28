@@ -1,4 +1,3 @@
-import Foundation
 import Petrel
 
 /// A `blue.moji.collection.item` as returned by the AppView's verified

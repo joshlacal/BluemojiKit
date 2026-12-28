@@ -22,6 +22,12 @@ let package = Package(
         .product(name: "PetrelBluemoji", package: "PetrelBluemoji"),
         .product(name: "AdaptiveGlyphKit", package: "AdaptiveGlyphKit"),
       ]),
-    .testTarget(name: "BluemojiKitTests", dependencies: ["BluemojiKit"]),
+    .testTarget(
+      name: "BluemojiKitTests",
+      dependencies: [
+        "BluemojiKit",
+        .product(name: "Petrel", package: "Petrel"),
+        .product(name: "PetrelBluemoji", package: "PetrelBluemoji"),
+      ]),
   ]
 )

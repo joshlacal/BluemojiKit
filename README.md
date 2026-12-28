@@ -68,7 +68,7 @@ Run `swift test` for fixtures, or `BLUEMOJI_LIVE=1 swift test` to include public
 
 ## Develop with Petrel 3
 
-The development version requires Xcode 27 or later, Swift 6.4 and Petrel 3.x starting at 3.1.0. Its [manifest](Package.swift) pins a [PetrelBluemoji revision](https://github.com/joshlacal/PetrelBluemoji/commit/ec8ed114ebb413bd9a1d41b2de35149076186582) with matching emoji types. Use a revision requirement for BluemojiKit while testing this version. Once PetrelBluemoji 0.2.0 is published, switch to a version requirement and verify clean resolution before tagging BluemojiKit.
+The development version requires Xcode 27 or later, Swift 6.4 and Petrel 3.x starting at 3.1.0. Its [manifest](Package.swift) pins a [PetrelBluemoji revision](https://github.com/joshlacal/PetrelBluemoji/commit/3f4b3127f8406ede1409c88b81d7675d1940a2de) with matching emoji types. Use a revision requirement for BluemojiKit while testing this version. Once PetrelBluemoji 0.2.0 is published, switch to a version requirement and verify clean resolution before tagging BluemojiKit.
 
 ## API reference
 
