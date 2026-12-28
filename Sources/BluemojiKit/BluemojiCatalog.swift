@@ -42,6 +42,8 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
 
 /// Public, unauthenticated AppView reads. Writes go directly to the account's PDS.
 public struct BluemojiCatalog: Sendable {
+  static let maximumMetadataBytes = 2_000_000
+
   let configuration: BluemojiConfiguration
   let session: URLSession
 
@@ -61,8 +63,13 @@ public struct BluemojiCatalog: Sendable {
 
   private struct Caches: Sendable {
     static let shared = Caches()
-    let records = BluemojiReadCache<Lookup, BluemojiItem>(limit: 128, lifetime: .seconds(30))
-    let assets = BluemojiReadCache<URL, Data>(limit: 24, lifetime: .seconds(120))
+    let records: BluemojiReadCache<Lookup, BluemojiItem>
+    let assets: BluemojiReadCache<URL, Data>
+
+    init(recordCacheLimit: Int = 128, recordLifetime: Duration = .seconds(30)) {
+      self.records = BluemojiReadCache(limit: recordCacheLimit, lifetime: recordLifetime)
+      self.assets = BluemojiReadCache(limit: 24, lifetime: .seconds(120))
+    }
   }
 
   private let caches: Caches
@@ -71,9 +78,27 @@ public struct BluemojiCatalog: Sendable {
     configuration: BluemojiConfiguration = .default,
     session: URLSession = BluemojiTransport.defaultSession
   ) {
+    self.init(
+      configuration: configuration, session: session,
+      recordCacheLimit: 128, recordLifetime: .seconds(30))
+  }
+
+  init(
+    configuration: BluemojiConfiguration = .default,
+    session: URLSession = BluemojiTransport.defaultSession,
+    recordCacheLimit: Int = 128,
+    recordLifetime: Duration
+  ) {
     self.configuration = configuration
     self.session = session
-    self.caches = session === BluemojiTransport.defaultSession ? .shared : Caches()
+    let usesSharedCaches =
+      session === BluemojiTransport.defaultSession
+      && recordCacheLimit == 128
+      && recordLifetime == .seconds(30)
+    self.caches =
+      usesSharedCaches
+      ? .shared
+      : Caches(recordCacheLimit: recordCacheLimit, recordLifetime: recordLifetime)
   }
 
   /// An empty query browses the requested account, or weekly trending items.
@@ -169,6 +194,33 @@ public struct BluemojiCatalog: Sendable {
     try await resolve(did: did, name: name, key: name, allowAdult: allowAdult)
   }
 
+  func verify(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> VerifiedItem? {
+    if let record, !record.isValidBluemojiItem(for: did) {
+      return nil
+    }
+    let key = record?.uri.recordKey ?? name
+    guard let item = try? await resolve(did: did, name: name, key: key, allowAdult: true),
+      record == nil || (record?.uri == item.reference.uri && record?.cid == item.reference.cid)
+    else { return nil }
+    return item.verifiedItem
+  }
+
+  func cachedVerifiedItem(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) -> VerifiedItem? {
+    if let record, !record.isValidBluemojiItem(for: did) {
+      return nil
+    }
+    let lookup = Lookup(
+      host: configuration.host, did: did, name: name, key: record?.uri.recordKey ?? name)
+    guard let item = caches.records.cachedValue(for: lookup),
+      record == nil || (record?.uri == item.reference.uri && record?.cid == item.reference.cid)
+    else { return nil }
+    return item.verifiedItem
+  }
+
   private func resolve(
     did: String, name: String, key: String, allowAdult: Bool
   ) async throws -> BluemojiItem {
@@ -212,9 +264,7 @@ public struct BluemojiCatalog: Sendable {
       throw BluemojiError.unavailable
     }
     if let record {
-      guard record.uri.collection == BlueMojiCollectionItem.typeIdentifier,
-        record.uri.authority == did, record.uri.recordKey != nil
-      else { throw BluemojiError.unavailable }
+      guard record.isValidBluemojiItem(for: did) else { throw BluemojiError.unavailable }
     }
     let item = try await resolve(
       did: did, name: name, key: record?.uri.recordKey ?? name, allowAdult: allowAdult)
@@ -275,7 +325,7 @@ public struct BluemojiCatalog: Sendable {
 
   private func read<T: Decodable>(_ method: String, _ params: [String: String?]) async throws -> T {
     let url = try configuration.requestURL(method, params)
-    let data = try await download(url, maximumBytes: 2_000_000)
+    let data = try await download(url, maximumBytes: Self.maximumMetadataBytes)
     return try JSONDecoder().decode(T.self, from: data)
   }
 
