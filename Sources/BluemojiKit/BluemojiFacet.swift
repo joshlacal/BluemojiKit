@@ -57,8 +57,7 @@ public enum BluemojiFacet {
       var record: ComAtprotoRepoStrongRef?
       if let fields {
         guard let ref = try? fields.decode(as: ComAtprotoRepoStrongRef.self),
-          ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
-          ref.uri.authority == did, ref.uri.recordKey != nil
+          ref.isValidBluemojiItem(for: did)
         else { continue }
         record = ref
       }
@@ -70,13 +69,19 @@ public enum BluemojiFacet {
     return claims
   }
 
-  static func allowsDisplay(_ fields: [String: ATProtoData], allowAdult: Bool) -> Bool {
-    if let adult = fields["adultOnly"],
-      adult != .bool(false) && !(allowAdult && adult == .bool(true))
-    {
-      return false
+  /// Defensive moderation check for unparsed `ATProtoData` fields.
+  /// When `allowAdult` is `nil` (for typed models that already decoded `adultOnly`),
+  /// any `"adultOnly"` entry in `extraFields` indicates malformed input and fails closed.
+  static func allowsDisplay(_ fields: [String: ATProtoData], allowAdult: Bool?) -> Bool {
+    if let adult = fields["adultOnly"] {
+      guard let allowAdult,
+        adult == .bool(false) || (allowAdult && adult == .bool(true))
+      else { return false }
     }
-    return fields["labels"] == nil || fields["labels"] == .array([])
+    switch fields["labels"] {
+    case nil, .array([]): return true
+    default: return false
+    }
   }
 
   private static func didAndName(
@@ -99,5 +104,13 @@ public enum BluemojiFacet {
       let name = raw["name"]?.stringValue
     else { return nil }
     return (did, name)
+  }
+}
+
+extension ComAtprotoRepoStrongRef {
+  func isValidBluemojiItem(for did: String) -> Bool {
+    uri.collection == BlueMojiCollectionItem.typeIdentifier
+      && uri.authority == did
+      && uri.recordKey != nil
   }
 }

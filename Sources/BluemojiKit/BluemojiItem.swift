@@ -20,10 +20,10 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
   private let fullSize: BlueMojiEmbedSticker.Formats_v0?
   private let host: URL
 
-  public var imageURL: URL { asset(thumbnail) ?? host }
+  public var imageURL: URL { asset(thumbnail.string) ?? host }
   public var stickerURL: URL? {
     guard let cid = stickerCID else { return nil }
-    return BluemojiMediaValidation.assetURL(host: host, did: did, cid: cid)
+    return asset(cid)
   }
 
   var inlineCID: String { thumbnail.string }
@@ -34,8 +34,19 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
     return cid.string
   }
 
-  private func asset(_ cid: CIDString) -> URL? {
-    BluemojiMediaValidation.assetURL(host: host, did: did, cid: cid.string)
+  var verifiedItem: VerifiedItem {
+    VerifiedItem(
+      did: did,
+      name: name,
+      alt: alt,
+      adultOnly: adultOnly,
+      png128CID: inline.png_128?.string,
+      webp128CID: inline.webp_128?.string,
+      animated128CID: inline.gif_128?.string ?? inline.apng_128?.string)
+  }
+
+  private func asset(_ cid: String) -> URL? {
+    try? BluemojiConfiguration(host: host).assetURL(did: did, cid: cid)
   }
 
   /// Supply the actual byte count if you disambiguate two collections' identical aliases.
@@ -79,22 +90,11 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
       !view.name.contains(where: { $0.isWhitespace || $0.isNewline })
     else { return nil }
 
-    let inline: BlueMojiRichtextFacet.Formats_v1
-    switch view.formats {
-    case .blueMojiCollectionItemFormatsV0(let f):
-      inline = .init(
-        png_128: f.png_128?.assetCID, webp_128: f.webp_128?.assetCID,
-        gif_128: f.gif_128?.assetCID)
-    case .blueMojiCollectionItemFormatsV1(let f):
-      inline = .init(
-        png_128: f.png_128?.assetCID, webp_128: f.webp_128?.assetCID,
-        gif_128: f.gif_128?.assetCID, apng_128: f.apng_128?.assetCID)
-    case .unexpected:
-      return nil
-    }
-    guard let thumbnail = inline.png_128 ?? inline.webp_128 ?? inline.gif_128 ?? inline.apng_128,
+    guard let parsed = view.inlineFormats,
+      let thumbnail = parsed.preferred,
       BluemojiMediaValidation.isValidPathSegment(thumbnail.string)
     else { return nil }
+    let inline = parsed.facetFormats
     if case .blueMojiCollectionItemStickerFormatsV0(let f) = view.stickerFormats {
       fullSize = .init(
         png_512: f.png_512?.assetCID, webp_512: f.webp_512?.assetCID,
@@ -118,6 +118,40 @@ extension Blob {
 }
 
 extension BlueMojiCollectionItem.ItemView {
+  struct InlineFormats: Sendable {
+    let png128: CIDString?
+    let webp128: CIDString?
+    let gif128: CIDString?
+    let apng128: CIDString?
+
+    var animated128: CIDString? { gif128 ?? apng128 }
+    var preferred: CIDString? { png128 ?? webp128 ?? animated128 }
+
+    var facetFormats: BlueMojiRichtextFacet.Formats_v1 {
+      BlueMojiRichtextFacet.Formats_v1(
+        png_128: png128, webp_128: webp128, gif_128: gif128, apng_128: apng128)
+    }
+  }
+
+  var inlineFormats: InlineFormats? {
+    switch formats {
+    case .blueMojiCollectionItemFormatsV0(let f):
+      InlineFormats(
+        png128: f.png_128?.assetCID,
+        webp128: f.webp_128?.assetCID,
+        gif128: f.gif_128?.assetCID,
+        apng128: nil)
+    case .blueMojiCollectionItemFormatsV1(let f):
+      InlineFormats(
+        png128: f.png_128?.assetCID,
+        webp128: f.webp_128?.assetCID,
+        gif128: f.gif_128?.assetCID,
+        apng128: f.apng_128?.assetCID)
+    case .unexpected:
+      nil
+    }
+  }
+
   /// Whether wire moderation fields (`adultOnly`, `labels`) decoded cleanly without
   /// degrading into `extraFields`. Malformed moderation fields always fail closed.
   var hasValidModerationFields: Bool {

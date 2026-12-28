@@ -43,6 +43,9 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
 
 /// Public, unauthenticated AppView reads. Writes go directly to the account's PDS.
 public struct BluemojiCatalog: Sendable {
+  static let maximumMetadataBytes = 2_000_000
+  static let maximumVerificationBytes = 65_536
+
   let configuration: BluemojiConfiguration
   let session: URLSession
 
@@ -60,10 +63,22 @@ public struct BluemojiCatalog: Sendable {
     let key: String
   }
 
+  private struct ResolvedRecord: Sendable {
+    let item: BluemojiItem?
+    let verifiedItem: VerifiedItem?
+    let uri: ATProtocolURI
+    let cid: CIDString?
+  }
+
   private struct Caches: Sendable {
     static let shared = Caches()
-    let records = BluemojiReadCache<Lookup, BluemojiItem>(limit: 128, lifetime: .seconds(30))
-    let assets = BluemojiReadCache<URL, Data>(limit: 24, lifetime: .seconds(120))
+    let records: BluemojiReadCache<Lookup, ResolvedRecord>
+    let assets: BluemojiReadCache<URL, Data>
+
+    init(recordCacheLimit: Int = 128, recordLifetime: Duration = .seconds(30)) {
+      self.records = BluemojiReadCache(limit: recordCacheLimit, lifetime: recordLifetime)
+      self.assets = BluemojiReadCache(limit: 24, lifetime: .seconds(120))
+    }
   }
 
   private let caches: Caches
@@ -72,9 +87,27 @@ public struct BluemojiCatalog: Sendable {
     configuration: BluemojiConfiguration = .default,
     session: URLSession = BluemojiTransport.defaultSession
   ) {
+    self.init(
+      configuration: configuration, session: session,
+      recordCacheLimit: 128, recordLifetime: .seconds(30))
+  }
+
+  init(
+    configuration: BluemojiConfiguration = .default,
+    session: URLSession = BluemojiTransport.defaultSession,
+    recordCacheLimit: Int = 128,
+    recordLifetime: Duration
+  ) {
     self.configuration = configuration
     self.session = session
-    self.caches = session === BluemojiTransport.defaultSession ? .shared : Caches()
+    let usesSharedCaches =
+      session === BluemojiTransport.defaultSession
+      && recordCacheLimit == 128
+      && recordLifetime == .seconds(30)
+    self.caches =
+      usesSharedCaches
+      ? .shared
+      : Caches(recordCacheLimit: recordCacheLimit, recordLifetime: recordLifetime)
   }
 
   /// An empty query browses the requested account, or weekly trending items.
@@ -173,20 +206,80 @@ public struct BluemojiCatalog: Sendable {
     try await resolve(did: did, name: name, key: name, allowAdult: allowAdult)
   }
 
+  func verify(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> VerifiedItem? {
+    try? await verifyItem(did: did, name: name, record: record)
+  }
+
+  func verifyItem(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async throws -> VerifiedItem {
+    if let record, !record.isValidBluemojiItem(for: did) {
+      throw BluemojiError.unavailable
+    }
+    let key = record?.uri.recordKey ?? name
+    let resolved = try await resolveRecord(did: did, name: name, key: key)
+    guard let item = resolved.verifiedItem,
+      record == nil || (record?.uri == resolved.uri && record?.cid == resolved.cid)
+    else { throw BluemojiError.unavailable }
+    return item
+  }
+
+  func cachedVerifiedItem(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) -> VerifiedItem? {
+    if let record, !record.isValidBluemojiItem(for: did) {
+      return nil
+    }
+    let lookup = Lookup(
+      host: configuration.host, did: did, name: name, key: record?.uri.recordKey ?? name)
+    guard let resolved = caches.records.cachedValue(for: lookup),
+      let item = resolved.verifiedItem,
+      record == nil || (record?.uri == resolved.uri && record?.cid == resolved.cid)
+    else { return nil }
+    return item
+  }
+
+  private func resolveRecord(
+    did: String, name: String, key: String
+  ) async throws -> ResolvedRecord {
+    let lookup = Lookup(host: configuration.host, did: did, name: name, key: key)
+    return try await caches.records.value(for: lookup) {
+      let output: BlueMojiCollectionGetItem.Output = try await read(
+        BlueMojiCollectionGetItem.typeIdentifier,
+        ["repo": did, "name": Self.lookupName(name, key: key)],
+        maximumBytes: Self.maximumVerificationBytes)
+      let catalogItem: BluemojiItem? = {
+        guard let item = BluemojiItem(output.item, host: configuration.host),
+          output.uri == item.reference.uri, item.did == did, item.name == name
+        else { return nil }
+        return item
+      }()
+      let verifiedItem: VerifiedItem? = {
+        guard let verified = BluemojiRenderer.decodeItem(output),
+          verified.did == did, verified.name == name
+        else { return nil }
+        return verified
+      }()
+      guard catalogItem != nil || verifiedItem != nil else {
+        throw BluemojiError.unavailable
+      }
+      return ResolvedRecord(
+        item: catalogItem,
+        verifiedItem: verifiedItem,
+        uri: output.uri,
+        cid: output.item.cid)
+    }
+  }
+
   private func resolve(
     did: String, name: String, key: String, allowAdult: Bool
   ) async throws -> BluemojiItem {
-    let lookup = Lookup(host: configuration.host, did: did, name: name, key: key)
-    let item = try await caches.records.value(for: lookup) {
-      let output: BlueMojiCollectionGetItem.Output = try await read(
-        BlueMojiCollectionGetItem.typeIdentifier,
-        ["repo": did, "name": Self.lookupName(name, key: key)])
-      guard let item = BluemojiItem(output.item, host: configuration.host),
-        output.uri == item.reference.uri, item.did == did, item.name == name
-      else { throw BluemojiError.unavailable }
-      return item
+    let resolved = try await resolveRecord(did: did, name: name, key: key)
+    guard let item = resolved.item, allowAdult || !item.adultOnly else {
+      throw BluemojiError.unavailable
     }
-    guard allowAdult || !item.adultOnly else { throw BluemojiError.unavailable }
     return item
   }
 
@@ -216,9 +309,7 @@ public struct BluemojiCatalog: Sendable {
       throw BluemojiError.unavailable
     }
     if let record {
-      guard record.uri.collection == BlueMojiCollectionItem.typeIdentifier,
-        record.uri.authority == did, record.uri.recordKey != nil
-      else { throw BluemojiError.unavailable }
+      guard record.isValidBluemojiItem(for: did) else { throw BluemojiError.unavailable }
     }
     let item = try await resolve(
       did: did, name: name, key: record?.uri.recordKey ?? name, allowAdult: allowAdult)
@@ -277,9 +368,13 @@ public struct BluemojiCatalog: Sendable {
     return data
   }
 
-  private func read<T: Decodable>(_ method: String, _ params: [String: String?]) async throws -> T {
+  private func read<T: Decodable>(
+    _ method: String,
+    _ params: [String: String?],
+    maximumBytes: Int = Self.maximumMetadataBytes
+  ) async throws -> T {
     let url = try configuration.requestURL(method, params)
-    let data = try await download(url, maximumBytes: 2_000_000)
+    let data = try await download(url, maximumBytes: maximumBytes)
     return try JSONDecoder().decode(T.self, from: data)
   }
 

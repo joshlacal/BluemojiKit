@@ -9,25 +9,14 @@ import UniformTypeIdentifiers
 
 @testable import BluemojiKit
 
-private final class CatalogProtocol: URLProtocol {
-  override class func canInit(with request: URLRequest) -> Bool { true }
-  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-  override func startLoading() {
+private final class CatalogProtocol: BaseStubURLProtocol {
+  override func response(for request: URLRequest) -> (Int, Data, [String: String]?)? {
     guard let url = request.url, request.httpMethod == "GET",
       request.value(forHTTPHeaderField: "Authorization") == nil,
       request.cachePolicy == .reloadIgnoringLocalCacheData
-    else {
-      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
-      return
-    }
-    let (code, data, headers) = BluemojiCatalogTests.response(url)
-    let response = HTTPURLResponse(
-      url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
-    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: data)
-    client?.urlProtocolDidFinishLoading(self)
+    else { return nil }
+    return BluemojiCatalogTests.response(url)
   }
-  override func stopLoading() {}
 }
 
 private final class RedirectProtocol: URLProtocol {
@@ -195,11 +184,11 @@ struct BluemojiCatalogTests {
     "stickerFormats":{"$type":"blue.moji.collection.item#stickerFormats_v0","png_512":\(blob)}}
     """
 
-  static let tamperedPNG = EnrichTests.sampleImage(type: .png, red: 0.9, green: 0.1, blue: 0.1)
-  static let sampleJPEG = EnrichTests.sampleImage(type: .jpeg)
-  static let jpegCID = EnrichTests.rawSHA256CID(for: sampleJPEG)
-  static let sampleTIFF = EnrichTests.sampleImage(type: .tiff)
-  static let tiffCID = EnrichTests.rawSHA256CID(for: sampleTIFF)
+  static let tamperedPNG = TestFixtures.sampleImage(type: .png, red: 0.9, green: 0.1, blue: 0.1)
+  static let sampleJPEG = TestFixtures.sampleImage(type: .jpeg)
+  static let jpegCID = TestFixtures.rawSHA256CID(for: sampleJPEG)
+  static let sampleTIFF = TestFixtures.sampleImage(type: .tiff)
+  static let tiffCID = TestFixtures.rawSHA256CID(for: sampleTIFF)
 
   static func response(_ url: URL) -> (Int, Data, [String: String]?) {
     // The AppView decodes a literal plus as a space before percent-decoding.
@@ -211,6 +200,13 @@ struct BluemojiCatalogTests {
     switch url.lastPathComponent {
     case "blue.moji.collection.searchItems":
       guard query("q") == "a+b&c %2B", query("cursor") == "n+2=" else { break }
+      if url.host == "large-list.test" {
+        let base = Data("{\"items\":[\(fixture)]}".utf8)
+        let padding = Data(
+          repeating: UInt8(ascii: " "),
+          count: BluemojiCatalog.maximumVerificationBytes - base.count + 1)
+        return (200, base + padding, nil)
+      }
       let adult = fixture.replacingOccurrences(of: "false", with: "true")
         .replacingOccurrences(of: "test1", with: "sensitive")
       let other = fixture.replacingOccurrences(of: did, with: "did:plc:4prkargawaafljpw576fztej")
@@ -224,6 +220,13 @@ struct BluemojiCatalogTests {
     case "blue.moji.collection.listCollection":
       guard query("repo") == did, query("reverse") == "true", query("cursor") == "n+2=" else {
         break
+      }
+      if url.host == "large-list.test" {
+        let base = Data("{\"items\":[\(fixture)]}".utf8)
+        let padding = Data(
+          repeating: UInt8(ascii: " "),
+          count: BluemojiCatalog.maximumVerificationBytes - base.count + 1)
+        return (200, base + padding, nil)
       }
       return (200, Data("{\"items\":[\(fixture)]}".utf8), nil)
     case "blue.moji.collection.getItem":
@@ -288,11 +291,9 @@ struct BluemojiCatalogTests {
   }
 
   func catalog(host: String = "example.test") -> BluemojiCatalog {
-    let config = URLSessionConfiguration.ephemeral
-    config.protocolClasses = [CatalogProtocol.self]
-    return BluemojiCatalog(
+    BluemojiCatalog(
       configuration: .init(host: URL(string: "https://\(host)")!),
-      session: URLSession(configuration: config))
+      session: TestFixtures.makeSession(protocolClasses: [CatalogProtocol.self]))
   }
 
   @Test func discovery() async throws {
@@ -432,26 +433,8 @@ struct BluemojiCatalogTests {
   private static func makePNG(
     width: Int, height: Int, colorSpace: CGColorSpace, opaque: Bool
   ) throws -> Data {
-    let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-    let context = try #require(
-      CGContext(
-        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-        space: colorSpace, bitmapInfo: format))
-    if opaque {
-      context.setFillColor(CGColor(colorSpace: colorSpace, components: [0.95, 0.2, 0.1, 1.0])!)
-      context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    } else {
-      context.clear(CGRect(x: 0, y: 0, width: width, height: height))
-      context.setFillColor(CGColor(colorSpace: colorSpace, components: [0.1, 0.4, 0.95, 1.0])!)
-      context.fillEllipse(
-        in: CGRect(x: 2, y: 2, width: max(1, width - 4), height: max(1, height - 4)))
-    }
-    let out = NSMutableData()
-    let dest = try #require(
-      CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil))
-    CGImageDestinationAddImage(dest, try #require(context.makeImage()), nil)
-    try #require(CGImageDestinationFinalize(dest))
-    return out as Data
+    try #require(
+      TestFixtures.makePNG(width: width, height: height, colorSpace: colorSpace, opaque: opaque))
   }
 
   @Test(arguments: [true, false], [false, true])
@@ -869,21 +852,8 @@ struct BluemojiCatalogTests {
     return data
   }
 
-  private static func makeSampleTIFF() throws -> Data {
-    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
-    let ctx = try #require(
-      CGContext(
-        data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
-        space: space,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-    ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.3, alpha: 1))
-    ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
-    let out = NSMutableData()
-    let dest = try #require(
-      CGImageDestinationCreateWithData(out, UTType.tiff.identifier as CFString, 1, nil))
-    CGImageDestinationAddImage(dest, try #require(ctx.makeImage()), nil)
-    try #require(CGImageDestinationFinalize(dest))
-    return out as Data
+  private static func makeSampleTIFF() -> Data {
+    TestFixtures.sampleImage(type: .tiff, width: 16, height: 16, red: 0.2, green: 0.6, blue: 0.3)
   }
 
   @Test func validationBeforeNetwork() async throws {
@@ -928,7 +898,7 @@ struct BluemojiCatalogTests {
           uploadBlob: noUpload, createRecord: noCreate)
       }
     }
-    let tiff = try Self.makeSampleTIFF()
+    let tiff = Self.makeSampleTIFF()
     await #expect(throws: BluemojiError.invalidImage) {
       try await catalog().publish(
         did: Self.did, name: "test1", alt: "image", imageData: tiff, sticker: false,
@@ -1200,6 +1170,29 @@ struct BluemojiCatalogTests {
         try await client.imageData(for: tamperedItem, sticker: true)
       }
     }
+  }
+
+  @Test func strongRefValidationHelperRejectsInvalidReferences() throws {
+    let valid = try ComAtprotoRepoStrongRef(
+      uri: ATProtocolURI(uriString: Self.uri),
+      cid: CIDString(cidString: Self.cid))
+    #expect(valid.isValidBluemojiItem(for: Self.did))
+    #expect(!valid.isValidBluemojiItem(for: "did:plc:4prkargawaafljpw576fztej"))
+
+    let wrongCollection = try ComAtprotoRepoStrongRef(
+      uri: ATProtocolURI(uriString: "at://\(Self.did)/app.bsky.feed.post/test1"),
+      cid: CIDString(cidString: Self.cid))
+    #expect(!wrongCollection.isValidBluemojiItem(for: Self.did))
+  }
+
+  @Test func listEndpointsPreserveLargerMetadataBudget() async throws {
+    #expect(BluemojiCatalog.maximumMetadataBytes == 2_000_000)
+    #expect(BluemojiCatalog.maximumVerificationBytes == 65_536)
+    let client = catalog(host: "large-list.test")
+    let searchPage = try await client.search(query: "a+b&c %2B", cursor: "n+2=")
+    #expect(searchPage.items.map(\.name) == [":test1:"])
+    let collectionPage = try await client.collection(repo: Self.did, cursor: "n+2=")
+    #expect(collectionPage.items.map(\.name) == [":test1:"])
   }
 
   @Test func chunkedDownloadStreamsAndEnforcesSizeLimit() async throws {
