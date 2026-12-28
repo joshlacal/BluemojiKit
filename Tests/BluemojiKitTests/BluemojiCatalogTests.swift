@@ -48,6 +48,95 @@ private final class RedirectProtocol: URLProtocol {
   override func stopLoading() {}
 }
 
+private final class SuspendedAssetProtocol: URLProtocol {
+  private struct Box: @unchecked Sendable {
+    let proto: SuspendedAssetProtocol
+  }
+
+  private struct State: Sendable {
+    var requests = 0
+    var active: Box?
+    var startWaiter: CheckedContinuation<Void, Never>?
+  }
+
+  private static let state = Mutex(State())
+
+  static var requestCount: Int {
+    state.withLock { $0.requests }
+  }
+
+  static func reset() {
+    state.withLock { state in
+      state.requests = 0
+      state.active = nil
+      state.startWaiter = nil
+    }
+  }
+
+  static func waitUntilStarted() async {
+    await withCheckedContinuation { continuation in
+      let alreadyStarted = state.withLock { state -> Bool in
+        if state.active != nil {
+          return true
+        }
+        state.startWaiter = continuation
+        return false
+      }
+      if alreadyStarted {
+        continuation.resume()
+      }
+    }
+  }
+
+  static func deliverNotFound() {
+    let active = state.withLock { state -> Box? in
+      let current = state.active
+      state.active = nil
+      return current
+    }
+    active?.proto.finishNotFound()
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    if url.lastPathComponent == BluemojiCatalogTests.asset {
+      let active = Box(proto: self)
+      let waiter = Self.state.withLock { state -> CheckedContinuation<Void, Never>? in
+        state.requests += 1
+        state.active = active
+        let waiter = state.startWaiter
+        state.startWaiter = nil
+        return waiter
+      }
+      waiter?.resume()
+      return
+    }
+    let (code, data, headers) = BluemojiCatalogTests.response(url)
+    let response = HTTPURLResponse(
+      url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
+
+  private func finishNotFound() {
+    guard let url = request.url else { return }
+    let response = HTTPURLResponse(
+      url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data())
+    client?.urlProtocolDidFinishLoading(self)
+  }
+}
+
 private final class ChunkedDownloadProtocol: URLProtocol {
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -808,6 +897,121 @@ struct BluemojiCatalogTests {
     _ = try await cache.value(for: "other") { await count.increment() }
     let afterEviction = try await cache.value(for: "item") { await count.increment() }
     #expect(afterEviction == 3)
+  }
+
+  @Test func readCacheNegativeCachesPermanentFailuresAndOverwritesOnInsert() async throws {
+    let attempts = Mutex(0)
+    let cache = BluemojiReadCache<String, Int>(
+      limit: 4,
+      lifetime: .seconds(30),
+      failureLifetime: .milliseconds(60),
+      shouldCacheError: { BluemojiError.isPermanentReadFailure($0) })
+
+    // Permanent BluemojiError values are cached until failureLifetime expires.
+    await #expect(throws: BluemojiError.unavailable) {
+      try await cache.value(for: "missing") {
+        attempts.withLock { $0 += 1 }
+        throw BluemojiError.unavailable
+      }
+    }
+    #expect(attempts.withLock { $0 } == 1)
+    #expect(cache.cachedValue(for: "missing") == nil)
+    if case .failure(let error) = cache.cachedResult(for: "missing") {
+      #expect(error as? BluemojiError == .unavailable)
+    } else {
+      Issue.record("Expected cached failure for permanent error")
+    }
+
+    await #expect(throws: BluemojiError.unavailable) {
+      try await cache.value(for: "missing") {
+        attempts.withLock { $0 += 1 }
+        return 42
+      }
+    }
+    #expect(attempts.withLock { $0 } == 1)
+
+    try await Task.sleep(for: .milliseconds(90))
+    let recovered = try await cache.value(for: "missing") {
+      attempts.withLock { $0 += 1 }
+      return 42
+    }
+    #expect(recovered == 42)
+    #expect(attempts.withLock { $0 } == 2)
+
+    // Transient URLError responses are never cached and retry immediately.
+    let transientAttempts = Mutex(0)
+    await #expect(throws: URLError.self) {
+      try await cache.value(for: "transient") {
+        transientAttempts.withLock { $0 += 1 }
+        throw URLError(.badServerResponse)
+      }
+    }
+    let retried = try await cache.value(for: "transient") {
+      transientAttempts.withLock { $0 += 1 }
+      return 7
+    }
+    #expect(retried == 7)
+    #expect(transientAttempts.withLock { $0 } == 2)
+
+    // CancellationError is never cached even when the predicate allows all errors.
+    let permissiveCache = BluemojiReadCache<String, Int>(
+      limit: 2,
+      lifetime: .seconds(30),
+      failureLifetime: .seconds(15),
+      shouldCacheError: { _ in true })
+    await #expect(throws: CancellationError.self) {
+      try await permissiveCache.value(for: "cancelled") { throw CancellationError() }
+    }
+    let afterCancel = try await permissiveCache.value(for: "cancelled") { 11 }
+    #expect(afterCancel == 11)
+
+    // insert(_:for:) immediately overwrites a cached negative entry.
+    await #expect(throws: BluemojiError.invalidImage) {
+      try await cache.value(for: "overwrite") { throw BluemojiError.invalidImage }
+    }
+    await cache.insert(99, for: "overwrite")
+    let seeded = try await cache.value(for: "overwrite") {
+      Issue.record("Unexpected load after insert")
+      return 0
+    }
+    #expect(seeded == 99)
+  }
+
+  @Test func seedUploadOverwritesCachedAssetFailure() async throws {
+    let client = catalog(host: "upload.test")
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    await #expect(throws: BluemojiError.unavailable) {
+      try await client.imageData(for: item)
+    }
+    await client.seedUpload(item, inline: EnrichTests.samplePNG(), sticker: nil)
+    let seeded = try await client.imageData(for: item)
+    #expect(seeded == EnrichTests.samplePNG())
+  }
+
+  @Test func seedUploadSurvivesLateNotFoundFromInFlightLoad() async throws {
+    SuspendedAssetProtocol.reset()
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [SuspendedAssetProtocol.self]
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://upload.test")!),
+      session: URLSession(configuration: config))
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let seededBytes = EnrichTests.samplePNG()
+
+    let inFlight = Task {
+      try await client.imageData(for: item)
+    }
+    await SuspendedAssetProtocol.waitUntilStarted()
+    await client.seedUpload(item, inline: seededBytes, sticker: nil)
+    SuspendedAssetProtocol.deliverNotFound()
+
+    await #expect(throws: BluemojiError.unavailable) {
+      try await inFlight.value
+    }
+
+    let next = try await client.imageData(for: item)
+    #expect(next == seededBytes)
+    #expect(SuspendedAssetProtocol.requestCount == 1)
   }
 
   @Test func resolveAliasBeforePermission() throws {

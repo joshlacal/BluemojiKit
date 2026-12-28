@@ -39,6 +39,16 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
       }
     }
   }
+
+  static func isPermanentReadFailure(_ error: Error) -> Bool {
+    guard let error = error as? BluemojiError else { return false }
+    switch error {
+    case .unavailable, .invalidImage, .tooLarge:
+      return true
+    default:
+      return false
+    }
+  }
 }
 
 /// Public, unauthenticated AppView reads. Writes go directly to the account's PDS.
@@ -75,9 +85,21 @@ public struct BluemojiCatalog: Sendable {
     let records: BluemojiReadCache<Lookup, ResolvedRecord>
     let assets: BluemojiReadCache<URL, Data>
 
-    init(recordCacheLimit: Int = 128, recordLifetime: Duration = .seconds(30)) {
-      self.records = BluemojiReadCache(limit: recordCacheLimit, lifetime: recordLifetime)
-      self.assets = BluemojiReadCache(limit: 24, lifetime: .seconds(120))
+    init(
+      recordCacheLimit: Int = 128,
+      recordLifetime: Duration = .seconds(30),
+      failureLifetime: Duration = .seconds(15)
+    ) {
+      self.records = BluemojiReadCache(
+        limit: recordCacheLimit,
+        lifetime: recordLifetime,
+        failureLifetime: failureLifetime,
+        shouldCacheError: { BluemojiError.isPermanentReadFailure($0) })
+      self.assets = BluemojiReadCache(
+        limit: 24,
+        lifetime: .seconds(120),
+        failureLifetime: failureLifetime,
+        shouldCacheError: { BluemojiError.isPermanentReadFailure($0) })
     }
   }
 
@@ -89,14 +111,15 @@ public struct BluemojiCatalog: Sendable {
   ) {
     self.init(
       configuration: configuration, session: session,
-      recordCacheLimit: 128, recordLifetime: .seconds(30))
+      recordCacheLimit: 128, recordLifetime: .seconds(30), failureLifetime: .seconds(15))
   }
 
   init(
     configuration: BluemojiConfiguration = .default,
     session: URLSession = BluemojiTransport.defaultSession,
     recordCacheLimit: Int = 128,
-    recordLifetime: Duration
+    recordLifetime: Duration,
+    failureLifetime: Duration = .seconds(15)
   ) {
     self.configuration = configuration
     self.session = session
@@ -104,10 +127,14 @@ public struct BluemojiCatalog: Sendable {
       session === BluemojiTransport.defaultSession
       && recordCacheLimit == 128
       && recordLifetime == .seconds(30)
+      && failureLifetime == .seconds(15)
     self.caches =
       usesSharedCaches
       ? .shared
-      : Caches(recordCacheLimit: recordCacheLimit, recordLifetime: recordLifetime)
+      : Caches(
+        recordCacheLimit: recordCacheLimit,
+        recordLifetime: recordLifetime,
+        failureLifetime: failureLifetime)
   }
 
   /// An empty query browses the requested account, or weekly trending items.
@@ -229,16 +256,29 @@ public struct BluemojiCatalog: Sendable {
   func cachedVerifiedItem(
     did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
   ) -> VerifiedItem? {
+    guard case .success(let item) = cachedVerifiedItemResult(did: did, name: name, record: record)
+    else { return nil }
+    return item
+  }
+
+  func cachedVerifiedItemResult(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) -> Result<VerifiedItem, Error>? {
     if let record, !record.isValidBluemojiItem(for: did) {
-      return nil
+      return .failure(BluemojiError.unavailable)
     }
     let lookup = Lookup(
       host: configuration.host, did: did, name: name, key: record?.uri.recordKey ?? name)
-    guard let resolved = caches.records.cachedValue(for: lookup),
-      let item = resolved.verifiedItem,
-      record == nil || (record?.uri == resolved.uri && record?.cid == resolved.cid)
-    else { return nil }
-    return item
+    guard let result = caches.records.cachedResult(for: lookup) else { return nil }
+    switch result {
+    case .failure(let error):
+      return .failure(error)
+    case .success(let resolved):
+      guard let item = resolved.verifiedItem,
+        record == nil || (record?.uri == resolved.uri && record?.cid == resolved.cid)
+      else { return .failure(BluemojiError.unavailable) }
+      return .success(item)
+    }
   }
 
   private func resolveRecord(
