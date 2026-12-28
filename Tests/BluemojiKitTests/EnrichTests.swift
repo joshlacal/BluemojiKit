@@ -110,18 +110,28 @@ struct EnrichTests {
     if let labelsJSON {
       extras += ",\"labels\":\(labelsJSON)"
     }
-    if let fallbackText {
-      extras += ",\"fallbackText\":\"\(fallbackText)\""
+    if let fallbackText,
+      let encoded = try? JSONEncoder().encode(fallbackText),
+      let literal = String(data: encoded, encoding: .utf8)
+    {
+      extras += ",\"fallbackText\":\(literal)"
     }
     return """
       {"uri":"at://\(did)/blue.moji.collection.item/test1","item":{"$type":"blue.moji.collection.item#itemView","uri":"at://\(did)/blue.moji.collection.item/test1","cid":"bafyreigcbejsa3332dexqnqg5t5nx5d46g57u2nndfotuiwjsq3hvsmkfa","did":"\(did)","name":":test1:","alt":"test1","createdAt":"2026-07-08T19:13:10.369Z","formats":{"$type":"blue.moji.collection.item#formats_v1","png_128":{"ref":{"$link":"\(cid)"},"size":21278,"$type":"blob","mimeType":"image/png"}},"adultOnly":\(adult)\(extras)}}
       """.data(using: .utf8)!
   }
 
-  static func labelJSON(_ val: String, neg: Bool = false) -> String {
+  static func labelJSON(
+    _ val: String,
+    neg: Bool = false,
+    src: String = EnrichTests.did,
+    uri: String? = nil,
+    cts: String = "2026-07-08T19:13:10.369Z"
+  ) -> String {
+    let targetURI = uri ?? "at://\(did)/blue.moji.collection.item/test1"
     let negField = neg ? ",\"neg\":true" : ""
     return """
-      {"src":"\(did)","uri":"at://\(did)/blue.moji.collection.item/test1","val":"\(val)","cts":"2026-07-08T19:13:10.369Z"\(negField)}
+      {"src":"\(src)","uri":"\(targetURI)","val":"\(val)","cts":"\(cts)"\(negField)}
       """
   }
 
@@ -577,6 +587,172 @@ struct EnrichTests {
     if case .rendered = result.outcomes.first?.status {
     } else {
       Issue.record("Expected rendered outcome when label is negated")
+    }
+  }
+
+  @Test("negation from another labeler does not cancel an active label")
+  func twoLabelersNegationScopedBySource() async throws {
+    let otherLabeler = "did:plc:z72i7hdynmk6r22z27h6tvur"
+    let cases = [
+      // Labeler A applies, labeler B negates -> A's label remains active.
+      "[\(Self.labelJSON("spoiler", src: Self.did, cts: "2026-07-08T19:13:10.000Z")),\(Self.labelJSON("spoiler", neg: true, src: otherLabeler, cts: "2026-07-08T19:13:11.000Z"))]",
+      // Both A and B apply, only A negates -> B's label remains active.
+      "[\(Self.labelJSON("spoiler", src: Self.did, cts: "2026-07-08T19:13:10.000Z")),\(Self.labelJSON("spoiler", src: otherLabeler, cts: "2026-07-08T19:13:11.000Z")),\(Self.labelJSON("spoiler", neg: true, src: Self.did, cts: "2026-07-08T19:13:12.000Z"))]",
+    ]
+    for labelsJSON in cases {
+      StubURLProtocol.handler = { url in
+        if url.path.contains("getItem") {
+          return (200, Self.getItemJSON(adult: false, labelsJSON: labelsJSON))
+        }
+        Issue.record("Gated item should not fetch image asset")
+        return (404, Data())
+      }
+      let renderer = BluemojiRenderer(session: Self.session())
+      let result = await renderer.enrich(
+        AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()],
+        policy: .default(allowAdult: false))
+      #expect(String(result.attributedString.characters) == "hi ◌")
+      let outcome = try #require(result.outcomes.first)
+      if case .gated(_, let reason, _) = outcome.status {
+        #expect(reason == BluemojiGatingReason(adultOnly: false, matchedLabels: ["spoiler"]))
+      } else {
+        Issue.record("Expected gated outcome, got \(outcome.status)")
+      }
+    }
+  }
+
+  @Test("negation for a different subject does not cancel an active label")
+  func negationScopedBySubject() async throws {
+    let otherURI = "at://\(Self.did)/blue.moji.collection.item/other"
+    let labelsJSON =
+      "[\(Self.labelJSON("spoiler", cts: "2026-07-08T19:13:10.000Z")),\(Self.labelJSON("spoiler", neg: true, uri: otherURI, cts: "2026-07-08T19:13:11.000Z"))]"
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") {
+        return (200, Self.getItemJSON(adult: false, labelsJSON: labelsJSON))
+      }
+      Issue.record("Gated item should not fetch image asset")
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let result = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()],
+      policy: .default(allowAdult: false))
+    #expect(String(result.attributedString.characters) == "hi ◌")
+    let outcome = try #require(result.outcomes.first)
+    if case .gated(_, let reason, _) = outcome.status {
+      #expect(reason == BluemojiGatingReason(adultOnly: false, matchedLabels: ["spoiler"]))
+    } else {
+      Issue.record("Expected gated outcome, got \(outcome.status)")
+    }
+  }
+
+  @Test("later reapplication restores a negated label and respects label ordering")
+  func laterReapplicationAndOrdering() async throws {
+    let reappliedCases = [
+      // Chronological apply -> negate -> reapply.
+      "[\(Self.labelJSON("spoiler", cts: "2026-07-08T19:13:10.000Z")),\(Self.labelJSON("spoiler", neg: true, cts: "2026-07-08T19:13:11.000Z")),\(Self.labelJSON("spoiler", cts: "2026-07-08T19:13:12.000Z"))]",
+      // Out-of-order array where reapply has a newer timestamp than negation.
+      "[\(Self.labelJSON("spoiler", cts: "2026-07-08T19:13:12.000Z")),\(Self.labelJSON("spoiler", neg: true, cts: "2026-07-08T19:13:11.000Z"))]",
+      // Equal-timestamp array order: apply -> negate -> reapply.
+      "[\(Self.labelJSON("spoiler")),\(Self.labelJSON("spoiler", neg: true)),\(Self.labelJSON("spoiler"))]",
+    ]
+    for labelsJSON in reappliedCases {
+      StubURLProtocol.handler = { url in
+        if url.path.contains("getItem") {
+          return (200, Self.getItemJSON(adult: false, labelsJSON: labelsJSON))
+        }
+        Issue.record("Gated item should not fetch image asset")
+        return (404, Data())
+      }
+      let renderer = BluemojiRenderer(session: Self.session())
+      let result = await renderer.enrich(
+        AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()],
+        policy: .default(allowAdult: false))
+      #expect(String(result.attributedString.characters) == "hi ◌")
+      let outcome = try #require(result.outcomes.first)
+      if case .gated(_, let reason, _) = outcome.status {
+        #expect(reason == BluemojiGatingReason(adultOnly: false, matchedLabels: ["spoiler"]))
+      } else {
+        Issue.record("Expected gated outcome, got \(outcome.status)")
+      }
+    }
+
+    // Out-of-order array where negation is newer than an older apply -> remains negated.
+    let staleApplyJSON =
+      "[\(Self.labelJSON("spoiler", neg: true, cts: "2026-07-08T19:13:12.000Z")),\(Self.labelJSON("spoiler", cts: "2026-07-08T19:13:10.000Z"))]"
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") {
+        return (200, Self.getItemJSON(adult: false, labelsJSON: staleApplyJSON))
+      }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+    let renderer = BluemojiRenderer(session: Self.session())
+    let result = await renderer.enrich(
+      AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()],
+      policy: .default(allowAdult: false))
+    #expect(String(result.attributedString.characters) == "hi \u{FFFC}")
+    if case .rendered = result.outcomes.first?.status {
+    } else {
+      Issue.record("Expected rendered outcome when older apply follows newer negation")
+    }
+  }
+
+  @Test("fallbackText is validated against the one-grapheme contract before display")
+  func fallbackTextOneGraphemeContract() async throws {
+    let validCases = ["!", "🔥", "👨‍👩‍👧‍👦", "e\u{0301}"]
+    for fallback in validCases {
+      StubURLProtocol.handler = { url in
+        if url.path.contains("getItem") {
+          return (200, Self.getItemJSON(adult: true, fallbackText: fallback))
+        }
+        Issue.record("Gated item should not fetch image asset")
+        return (404, Data())
+      }
+      let renderer = BluemojiRenderer(session: Self.session())
+      let result = await renderer.enrich(
+        AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()],
+        policy: .default(allowAdult: false))
+      #expect(String(result.attributedString.characters) == "hi \(fallback)")
+      let outcome = try #require(result.outcomes.first)
+      if case .gated(_, _, let displayedFallback) = outcome.status {
+        #expect(displayedFallback == fallback)
+      } else {
+        Issue.record("Expected gated outcome, got \(outcome.status)")
+      }
+    }
+
+    let invalidCases = [
+      "",
+      "ab",
+      "NSFW",
+      "😀😀",
+      " ",
+      "\n",
+      "\u{0000}",
+      "\u{200B}",
+      "\u{202E}",
+      "a" + String(repeating: "\u{0301}", count: 40),
+    ]
+    for invalid in invalidCases {
+      StubURLProtocol.handler = { url in
+        if url.path.contains("getItem") {
+          return (200, Self.getItemJSON(adult: true, fallbackText: invalid))
+        }
+        Issue.record("Gated item should not fetch image asset")
+        return (404, Data())
+      }
+      let renderer = BluemojiRenderer(session: Self.session())
+      let result = await renderer.enrich(
+        AttributedString("hi :test1:"), text: "hi :test1:", facets: [Self.facet()],
+        policy: .default(allowAdult: false))
+      #expect(String(result.attributedString.characters) == "hi ◌")
+      let outcome = try #require(result.outcomes.first)
+      if case .gated(_, _, let displayedFallback) = outcome.status {
+        #expect(displayedFallback == VerifiedItem.defaultFallbackText)
+      } else {
+        Issue.record("Expected gated outcome, got \(outcome.status)")
+      }
     }
   }
 

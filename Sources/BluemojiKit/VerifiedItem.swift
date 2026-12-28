@@ -40,33 +40,75 @@ public struct VerifiedItem: Sendable, Equatable {
     self.animated128CID = animated128CID
   }
 
-  /// Active (non-negated) moderation label values on this item, preserving order.
+  /// Active (non-negated) moderation label values on this item, matching negations by
+  /// source, subject, and value in label order.
   public var activeLabelValues: [String] {
     labels.activeLabelValues
   }
 
-  /// Safe fallback text to display when the emoji is gated (`fallbackText` if non-empty,
-  /// else `"◌"`).
+  /// Safe fallback text to display when the emoji is gated (`fallbackText` if it satisfies
+  /// the single-grapheme contract, else `"◌"`).
   public var effectiveFallbackText: String {
-    guard let fallbackText, !fallbackText.isEmpty else { return Self.defaultFallbackText }
+    guard let fallbackText, Self.isValidFallbackText(fallbackText) else {
+      return Self.defaultFallbackText
+    }
     return fallbackText
+  }
+
+  /// Validates `fallbackText` against the one-grapheme contract: exactly one visible
+  /// extended grapheme cluster (within 64 UTF-8 bytes) with no whitespace, newlines,
+  /// control characters, or invisible format-only scalars.
+  static func isValidFallbackText(_ text: String) -> Bool {
+    guard text.count == 1, text.utf8.count <= 64, let character = text.first else {
+      return false
+    }
+    guard !character.isWhitespace, !character.isNewline else {
+      return false
+    }
+    guard !character.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
+    else {
+      return false
+    }
+    return character.unicodeScalars.contains(where: { $0.properties.generalCategory != .format })
   }
 
   /// Preferred inline blob CID (PNG first — simplest to decode).
   public var inlineCID: String? { png128CID ?? webp128CID ?? animated128CID }
 }
 
+private struct ActiveLabelKey: Hashable {
+  let src: String
+  let uri: String
+  let val: String
+
+  init(_ label: ComAtprotoLabelDefs.Label) {
+    self.src = label.src.didString()
+    self.uri = label.uri.uriString()
+    self.val = label.val
+  }
+}
+
+private struct ResolvedLabel {
+  let label: ComAtprotoLabelDefs.Label
+  let order: Int
+}
+
 extension [ComAtprotoLabelDefs.Label] {
   var activeLabelValues: [String] {
-    var negated: Set<String> = []
-    for label in self where label.neg == true {
-      negated.insert(label.val)
+    var latest: [ActiveLabelKey: ResolvedLabel] = [:]
+    for (index, label) in enumerated() {
+      let key = ActiveLabelKey(label)
+      if let existing = latest[key], existing.label.cts.date > label.cts.date {
+        continue
+      }
+      latest[key] = ResolvedLabel(label: label, order: index)
     }
     var seen: Set<String> = []
     var result: [String] = []
-    for label in self where label.neg != true {
-      guard !negated.contains(label.val), seen.insert(label.val).inserted else { continue }
-      result.append(label.val)
+    for entry in latest.values.sorted(by: { $0.order < $1.order }) where entry.label.neg != true {
+      if seen.insert(entry.label.val).inserted {
+        result.append(entry.label.val)
+      }
     }
     return result
   }
