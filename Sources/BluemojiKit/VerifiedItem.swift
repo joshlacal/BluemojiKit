@@ -1,5 +1,3 @@
-import Foundation
-
 /// A `blue.moji.collection.item` as returned by the AppView's verified
 /// `getItem` read — the trust anchor for rendering. Never construct this from a
 /// self-attested facet; only from ``BluemojiRenderer`` verification.

@@ -115,7 +115,7 @@ struct EnrichTests {
     let alphaInfo: CGImageAlphaInfo = type == .jpeg ? .noneSkipLast : .premultipliedLast
     let ctx = CGContext(
       data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
-      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: alphaInfo.rawValue)!
+      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: alphaInfo.rawValue)!
     ctx.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: 1))
     ctx.fillEllipse(in: CGRect(x: 8, y: 8, width: 112, height: 112))
     let out = NSMutableData()

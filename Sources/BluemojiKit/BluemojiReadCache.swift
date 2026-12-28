@@ -1,4 +1,3 @@
-import Foundation
 import Synchronization
 
 /// Short-lived successful reads only. Custom URL sessions keep separate caches,
