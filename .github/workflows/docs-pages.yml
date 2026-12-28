@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   docs-pages:
-    uses: joshlacal/AdaptiveGlyphKit/.github/workflows/reusable-docc-pages.yml@0ff808cd7d8a0947e4d8f440c11c372761293e38
+    uses: joshlacal/AdaptiveGlyphKit/.github/workflows/reusable-docc-pages.yml@08f36817da26d99d7a0d06a3f7c2803510b175a9
     permissions:
       contents: read
       pages: write
