@@ -45,7 +45,8 @@ public struct VerifiedItem: Sendable, Equatable {
     labels.activeLabelValues
   }
 
-  /// Safe fallback text to display when the emoji is gated (`fallbackText` if non-empty, else `"◌"`).
+  /// Safe fallback text to display when the emoji is gated (`fallbackText` if non-empty,
+  /// else `"◌"`).
   public var effectiveFallbackText: String {
     guard let fallbackText, !fallbackText.isEmpty else { return Self.defaultFallbackText }
     return fallbackText

@@ -44,31 +44,36 @@ public enum BluemojiFacet {
     var claims: [BluemojiClaim] = []
     for facet in facets {
       // A link, mention or another feature sharing this range must remain visible.
-      guard facet.features.count == 1, case let .unexpected(container) = facet.features[0],
-            let (did, name) = didAndName(
-              from: container,
-              filterSelfAttested: filterSelfAttested,
-              allowAdult: allowAdult
-            )
+      guard facet.features.count == 1, case .unexpected(let container) = facet.features[0],
+        let (did, name) = didAndName(
+          from: container,
+          filterSelfAttested: filterSelfAttested,
+          allowAdult: allowAdult
+        )
       else { continue }
-      let fields = container.decoded(BlueMojiRichtextFacet.self)?.extraFields["record"]
+      let fields =
+        container.decoded(BlueMojiRichtextFacet.self)?.extraFields["record"]
         ?? container.rawData?["record"]
       var record: ComAtprotoRepoStrongRef?
       if let fields {
         guard let ref = try? fields.decode(as: ComAtprotoRepoStrongRef.self),
-              ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
-              ref.uri.authority == did, ref.uri.recordKey != nil else { continue }
+          ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
+          ref.uri.authority == did, ref.uri.recordKey != nil
+        else { continue }
         record = ref
       }
-      claims.append(BluemojiClaim(
-        did: did, name: name,
-        byteStart: facet.index.byteStart, byteEnd: facet.index.byteEnd, record: record))
+      claims.append(
+        BluemojiClaim(
+          did: did, name: name,
+          byteStart: facet.index.byteStart, byteEnd: facet.index.byteEnd, record: record))
     }
     return claims
   }
 
   static func allowsDisplay(_ fields: [String: ATProtoData], allowAdult: Bool) -> Bool {
-    if let adult = fields["adultOnly"], adult != .bool(false) && !(allowAdult && adult == .bool(true)) {
+    if let adult = fields["adultOnly"],
+      adult != .bool(false) && !(allowAdult && adult == .bool(true))
+    {
       return false
     }
     return fields["labels"] == nil || fields["labels"] == .array([])
@@ -82,15 +87,16 @@ public enum BluemojiFacet {
     if let typed = container.decoded(BlueMojiRichtextFacet.self) {
       if filterSelfAttested {
         guard typed.labels == nil, allowAdult || typed.adultOnly != true,
-              allowsDisplay(typed.extraFields, allowAdult: allowAdult) else { return nil }
+          allowsDisplay(typed.extraFields, allowAdult: allowAdult)
+        else { return nil }
       }
       return (typed.did, typed.name)
     }
     guard container.typeIdentifier == type,
-          let raw = container.rawData, case let .object(fields) = raw,
-          !filterSelfAttested || allowsDisplay(fields, allowAdult: allowAdult),
-          let did = raw["did"]?.stringValue,
-          let name = raw["name"]?.stringValue
+      let raw = container.rawData, case .object(let fields) = raw,
+      !filterSelfAttested || allowsDisplay(fields, allowAdult: allowAdult),
+      let did = raw["did"]?.stringValue,
+      let name = raw["name"]?.stringValue
     else { return nil }
     return (did, name)
   }

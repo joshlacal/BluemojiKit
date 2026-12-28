@@ -13,15 +13,27 @@ public struct BluemojiConfiguration: Sendable {
     self.maximumDimension = maximumDimension
   }
 
+  func validatedHost() throws -> URL {
+    guard host.scheme?.lowercased() == "https",
+      let hostName = host.host, !hostName.isEmpty
+    else {
+      throw BluemojiError.unavailable
+    }
+    return host
+  }
+
   func requestURL(_ method: String, _ parameters: [String: String?]) throws -> URL {
-    let endpoint = host.appending(path: "xrpc").appending(component: method)
+    let baseHost = try validatedHost()
+    let endpoint = baseHost.appending(path: "xrpc").appending(component: method)
     guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
       throw BluemojiError.unavailable
     }
     let items = parameters.compactMapValues { $0 }.sorted { $0.key < $1.key }
-    components.queryItems = items.isEmpty ? nil : items.map { URLQueryItem(name: $0.key, value: $0.value) }
+    components.queryItems =
+      items.isEmpty ? nil : items.map { URLQueryItem(name: $0.key, value: $0.value) }
     // Foundation leaves '+' literal, but the AppView decodes it as a space.
-    components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(
+      of: "+", with: "%2B")
     guard let url = components.url else { throw BluemojiError.unavailable }
     return url
   }
