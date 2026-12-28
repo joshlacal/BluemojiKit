@@ -141,6 +141,34 @@ private final class ChunkedDownloadProtocol: URLProtocol {
   override func stopLoading() {}
 }
 
+private final class HoldChunkedDownloadProtocol: URLProtocol {
+  static let started = Mutex(0)
+  static let stopped = Mutex(0)
+
+  static func reset() {
+    started.withLock { $0 = 0 }
+    stopped.withLock { $0 = 0 }
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    Self.started.withLock { $0 += 1 }
+  }
+
+  override func stopLoading() {
+    Self.stopped.withLock { $0 += 1 }
+  }
+}
+
 @Suite("Public catalog and authenticated publishing")
 struct BluemojiCatalogTests {
   static let did = EnrichTests.did
@@ -1212,5 +1240,41 @@ struct BluemojiCatalogTests {
         maximumBytes: 1024,
         allowedContentTypes: BluemojiMediaValidation.allowedRasterContentTypes)
     }
+  }
+
+  @Test func chunkedDownloadCancelsInFlightTask() async throws {
+    HoldChunkedDownloadProtocol.reset()
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [HoldChunkedDownloadProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+      session.invalidateAndCancel()
+      HoldChunkedDownloadProtocol.reset()
+    }
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://chunked.test")!),
+      session: session)
+
+    let downloadTask = Task {
+      try await client.download(
+        URL(string: "https://chunked.test/hold")!,
+        maximumBytes: 1024,
+        allowedContentTypes: BluemojiMediaValidation.allowedRasterContentTypes)
+    }
+    while HoldChunkedDownloadProtocol.started.withLock({ $0 }) == 0 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+
+    downloadTask.cancel()
+    await #expect(throws: CancellationError.self) {
+      _ = try await downloadTask.value
+    }
+
+    var attempts = 0
+    while HoldChunkedDownloadProtocol.stopped.withLock({ $0 }) == 0, attempts < 200 {
+      try await Task.sleep(for: .milliseconds(5))
+      attempts += 1
+    }
+    #expect(HoldChunkedDownloadProtocol.stopped.withLock { $0 } >= 1)
   }
 }
