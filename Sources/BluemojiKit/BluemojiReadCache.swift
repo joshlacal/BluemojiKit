@@ -45,6 +45,10 @@ actor BluemojiReadCache<Key: Hashable & Sendable, Value: Sendable> {
     return value
   }
 
+  func waiterCount(for key: Key) -> Int {
+    pending[key]?.waiters.count ?? 0
+  }
+
   func insert(_ value: Value, for key: Key) {
     let expires = lifetime.map { ContinuousClock.Instant.now + $0 }
     storage.withLock { $0.set((expires, .success(value)), forKey: key) }

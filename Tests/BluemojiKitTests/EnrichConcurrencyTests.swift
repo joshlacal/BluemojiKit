@@ -294,7 +294,9 @@ extension EnrichTests {
       }
     }
 
+    let blockedDeadline = ContinuousClock.now + .seconds(5)
     while blockedForges.withLock({ $0 }) < 2 {
+      try #require(ContinuousClock.now < blockedDeadline)
       try await Task.sleep(for: .milliseconds(5))
     }
 

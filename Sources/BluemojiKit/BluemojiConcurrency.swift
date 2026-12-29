@@ -22,6 +22,10 @@ final class AsyncConcurrencyLimiter: Sendable {
   let limit: Int
   private let state: Mutex<State>
 
+  var pendingWaiterCount: Int {
+    state.withLock { $0.waiterQueue.count }
+  }
+
   init(limit: Int) {
     let clamped = max(1, limit)
     self.limit = clamped

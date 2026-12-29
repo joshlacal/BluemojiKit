@@ -261,6 +261,7 @@ struct ConcurrentEnrichTests {
     config.protocolClasses = [BatchCancelURLProtocol.self]
     let session = URLSession(configuration: config)
     defer {
+      BatchCancelURLProtocol.deliverHeld()
       session.invalidateAndCancel()
       BatchCancelURLProtocol.reset()
     }
@@ -283,15 +284,19 @@ struct ConcurrentEnrichTests {
       await renderer.enrich(
         AttributedString(post1Text), text: post1Text, facets: post1Facets, allowAdult: false)
     }
-    while BatchCancelURLProtocol.heldStarted.withLock({ $0 }) == 0 {
-      try await Task.sleep(for: .milliseconds(5))
+    let started = try await Self.waitUntil {
+      BatchCancelURLProtocol.heldStarted.withLock { $0 } > 0
     }
+    try #require(started)
 
     let post2Task = Task {
       await renderer.enrich(
         AttributedString(post2Text), text: post2Text, facets: [post2Facet], allowAdult: false)
     }
-    try await Task.sleep(for: .milliseconds(20))
+    let coalesced = try await Self.waitUntil {
+      await renderer.pendingVerificationWaiterCount(did: EnrichTests.did, name: ":b1:") >= 2
+    }
+    try #require(coalesced)
 
     post1Task.cancel()
     let post1Result = await post1Task.value
@@ -306,6 +311,62 @@ struct ConcurrentEnrichTests {
     #expect(requested.filter { $0 == ":b1:" }.count == 1)
     #expect(!requested.contains(":b5:"))
     #expect(!requested.contains(":b6:"))
+  }
+
+  @Test("cancelling saturated enrich with limit one preserves coalesced shared read")
+  func cancellingSaturatedEnrichPreservesCoalescedReadWithLimitOne() async throws {
+    BatchCancelURLProtocol.reset()
+    let config = URLSessionConfiguration.ephemeral
+    config.httpMaximumConnectionsPerHost = 6
+    config.protocolClasses = [BatchCancelURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+      BatchCancelURLProtocol.deliverHeld()
+      session.invalidateAndCancel()
+      BatchCancelURLProtocol.reset()
+    }
+
+    let renderer = BluemojiRenderer(
+      configuration: BluemojiConfiguration(
+        maximumConcurrentOperations: 1,
+        maximumConcurrentGlyphForges: 1),
+      session: session)
+    let (post1Text, post1Facets) = Self.makePost(names: [":b1:", ":b2:"])
+    let post2Text = "hi :b1:"
+    let post2Facet = EnrichTests.facet(name: ":b1:", byteStart: 3, byteEnd: 3 + ":b1:".utf8.count)
+
+    let post1Task = Task {
+      await renderer.enrich(
+        AttributedString(post1Text), text: post1Text, facets: post1Facets, allowAdult: false)
+    }
+    let started = try await Self.waitUntil {
+      BatchCancelURLProtocol.heldStarted.withLock { $0 } > 0
+    }
+    try #require(started)
+
+    // The single operation permit is now saturated by :b1:; post2 must still coalesce
+    // onto the in-flight read rather than queueing behind the limiter.
+    let post2Task = Task {
+      await renderer.enrich(
+        AttributedString(post2Text), text: post2Text, facets: [post2Facet], allowAdult: false)
+    }
+    let coalesced = try await Self.waitUntil {
+      await renderer.pendingVerificationWaiterCount(did: EnrichTests.did, name: ":b1:") >= 2
+    }
+    try #require(coalesced)
+
+    post1Task.cancel()
+    let post1Result = await post1Task.value
+    #expect(String(post1Result.characters) == post1Text)
+    #expect(BatchCancelURLProtocol.heldStopped.withLock { $0 } == 0)
+
+    BatchCancelURLProtocol.deliverHeld()
+    let post2Result = await post2Task.value
+    #expect(String(post2Result.characters) == "hi \u{FFFC}")
+
+    let requested = BatchCancelURLProtocol.requestedNames.withLock { $0 }
+    #expect(requested.filter { $0 == ":b1:" }.count == 1)
+    #expect(!requested.contains(":b2:"))
   }
 
   @Test("concurrent enrich and prefetch calls share the renderer operation concurrency cap")
@@ -387,9 +448,10 @@ struct ConcurrentEnrichTests {
       }
     }
 
-    while SharedLimiterURLProtocol.heldCount() < 4 {
-      try await Task.sleep(for: .milliseconds(5))
+    let saturated = try await Self.waitUntil {
+      SharedLimiterURLProtocol.heldCount() >= 4
     }
+    try #require(saturated)
 
     // Queue an enrich and a prefetch call behind the saturated limiter.
     let (queuedEnrichText, queuedEnrichFacets) = Self.makePost(names: [":q1:"])
@@ -406,7 +468,10 @@ struct ConcurrentEnrichTests {
         text: queuedPrefetchText, facets: queuedPrefetchFacets, allowAdult: false)
     }
 
-    try await Task.sleep(for: .milliseconds(25))
+    let waitersQueued = try await Self.waitUntil {
+      renderer.pendingOperationWaiterCount() >= 2
+    }
+    try #require(waitersQueued)
     let beforeCancel = SharedLimiterURLProtocol.snapshot().requested
     #expect(!beforeCancel.contains(":q1:"))
     #expect(!beforeCancel.contains(":q2:"))
@@ -417,6 +482,7 @@ struct ConcurrentEnrichTests {
     let cancelledEnrichOutput = await queuedEnrichTask.value
     await queuedPrefetchTask.value
     #expect(String(cancelledEnrichOutput.characters) == queuedEnrichText)
+    #expect(renderer.pendingOperationWaiterCount() == 0)
 
     let afterCancel = SharedLimiterURLProtocol.snapshot().requested
     #expect(!afterCancel.contains(":q1:"))
@@ -439,9 +505,10 @@ struct ConcurrentEnrichTests {
       }
     }
 
-    while SharedLimiterURLProtocol.heldCount() < 4 {
-      try await Task.sleep(for: .milliseconds(5))
+    let allPermitsAvailable = try await Self.waitUntil {
+      SharedLimiterURLProtocol.heldCount() >= 4
     }
+    try #require(allPermitsAvailable)
     #expect(SharedLimiterURLProtocol.heldCount() == 4)
 
     SharedLimiterURLProtocol.deliverAllHeld()
@@ -449,6 +516,21 @@ struct ConcurrentEnrichTests {
       let output = await task.value
       #expect(String(output.characters) == "\u{FFFC}")
     }
+  }
+
+  private static func waitUntil(
+    timeout: Duration = .seconds(5),
+    pollInterval: Duration = .milliseconds(5),
+    _ condition: @Sendable () async -> Bool
+  ) async throws -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while !(await condition()) {
+      if ContinuousClock.now >= deadline {
+        return false
+      }
+      try await Task.sleep(for: pollInterval)
+    }
+    return true
   }
 
   private static func makePost(names: [String]) -> (String, [AppBskyRichtextFacet]) {

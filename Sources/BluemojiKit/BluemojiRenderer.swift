@@ -74,18 +74,20 @@ public actor BluemojiRenderer {
   ) {
     self.configuration = configuration
     self.session = session
+    let operationLimiter = AsyncConcurrencyLimiter(
+      limit: configuration.maximumConcurrentOperations)
+    self.operationLimiter = operationLimiter
     self.catalog = BluemojiCatalog(
       configuration: configuration,
       session: session,
       recordCacheLimit: 1024,
       recordLifetime: verificationLifetime,
-      failureLifetime: failureLifetime)
+      failureLifetime: failureLifetime,
+      operationLimiter: operationLimiter)
     self.glyphCache = BluemojiReadCache(
       limit: 256,
       failureLifetime: failureLifetime,
       shouldCacheError: { BluemojiError.isPermanentReadFailure($0) })
-    self.operationLimiter = AsyncConcurrencyLimiter(
-      limit: configuration.maximumConcurrentOperations)
     self.forgeQueue = GlyphForgeQueue(
       maxConcurrentForges: configuration.maximumConcurrentGlyphForges)
     self.makeGlyph = makeGlyph
@@ -250,25 +252,18 @@ public actor BluemojiRenderer {
         for key in batch {
           group.addTask {
             guard !Task.isCancelled else { return (key, nil) }
-            let resolvedGlyph: NSAdaptiveImageGlyph?
-            do {
-              resolvedGlyph = try await operationLimiter.withPermit {
-                try Task.checkCancellation()
-                guard let item = await verify(key, catalog: catalog),
-                  !item.adultOnly || allowAdult
-                else { return nil }
-                try Task.checkCancellation()
-                return await glyph(
-                  for: item,
-                  glyphCache: glyphCache,
-                  configuration: configuration,
-                  catalog: catalog,
-                  forgeQueue: forgeQueue,
-                  makeGlyph: makeGlyph)
-              }
-            } catch {
-              resolvedGlyph = nil
-            }
+            guard let item = await verify(key, catalog: catalog),
+              !item.adultOnly || allowAdult
+            else { return (key, nil) }
+            guard !Task.isCancelled else { return (key, nil) }
+            let resolvedGlyph = await glyph(
+              for: item,
+              glyphCache: glyphCache,
+              configuration: configuration,
+              catalog: catalog,
+              operationLimiter: operationLimiter,
+              forgeQueue: forgeQueue,
+              makeGlyph: makeGlyph)
             return (key, resolvedGlyph)
           }
         }
@@ -351,17 +346,15 @@ public actor BluemojiRenderer {
         for key in batch {
           group.addTask {
             guard !Task.isCancelled else { return }
-            try? await operationLimiter.withPermit {
-              try Task.checkCancellation()
-              await prefetchItem(
-                key,
-                allowAdult: allowAdult,
-                glyphCache: glyphCache,
-                configuration: configuration,
-                catalog: catalog,
-                forgeQueue: forgeQueue,
-                makeGlyph: makeGlyph)
-            }
+            await prefetchItem(
+              key,
+              allowAdult: allowAdult,
+              glyphCache: glyphCache,
+              configuration: configuration,
+              catalog: catalog,
+              operationLimiter: operationLimiter,
+              forgeQueue: forgeQueue,
+              makeGlyph: makeGlyph)
           }
         }
       }
@@ -374,6 +367,7 @@ public actor BluemojiRenderer {
     glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
     configuration: BluemojiConfiguration,
     catalog: BluemojiCatalog,
+    operationLimiter: AsyncConcurrencyLimiter,
     forgeQueue: GlyphForgeQueue,
     makeGlyph: @escaping GlyphForge
   ) async {
@@ -386,6 +380,7 @@ public actor BluemojiRenderer {
       glyphCache: glyphCache,
       configuration: configuration,
       catalog: catalog,
+      operationLimiter: operationLimiter,
       forgeQueue: forgeQueue,
       makeGlyph: makeGlyph)
   }
@@ -427,6 +422,16 @@ public actor BluemojiRenderer {
       animated128CID: parsed?.animated128?.string)
   }
 
+  nonisolated func pendingVerificationWaiterCount(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> Int {
+    await catalog.pendingVerificationWaiterCount(did: did, name: name, record: record)
+  }
+
+  nonisolated func pendingOperationWaiterCount() -> Int {
+    operationLimiter.pendingWaiterCount
+  }
+
   // MARK: Glyph
 
   nonisolated func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
@@ -435,6 +440,7 @@ public actor BluemojiRenderer {
       glyphCache: glyphCache,
       configuration: configuration,
       catalog: catalog,
+      operationLimiter: operationLimiter,
       forgeQueue: forgeQueue,
       makeGlyph: makeGlyph)
   }
@@ -444,18 +450,21 @@ public actor BluemojiRenderer {
     glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
     configuration: BluemojiConfiguration,
     catalog: BluemojiCatalog,
+    operationLimiter: AsyncConcurrencyLimiter,
     forgeQueue: GlyphForgeQueue,
     makeGlyph: @escaping GlyphForge
   ) async -> NSAdaptiveImageGlyph? {
     guard let key = glyphKey(for: item) else { return nil }
     return try? await glyphCache.value(for: key) {
-      try await performGlyph(
-        item: item,
-        key: key,
-        configuration: configuration,
-        catalog: catalog,
-        forgeQueue: forgeQueue,
-        makeGlyph: makeGlyph)
+      try await operationLimiter.withPermit {
+        try await performGlyph(
+          item: item,
+          key: key,
+          configuration: configuration,
+          catalog: catalog,
+          forgeQueue: forgeQueue,
+          makeGlyph: makeGlyph)
+      }
     }
   }
 

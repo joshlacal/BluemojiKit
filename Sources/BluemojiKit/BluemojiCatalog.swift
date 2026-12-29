@@ -102,6 +102,7 @@ public struct BluemojiCatalog: Sendable {
   }
 
   private let caches: Caches
+  private let operationLimiter: AsyncConcurrencyLimiter?
 
   public init(
     configuration: BluemojiConfiguration = .default,
@@ -117,7 +118,8 @@ public struct BluemojiCatalog: Sendable {
     session: URLSession = BluemojiTransport.defaultSession,
     recordCacheLimit: Int = 128,
     recordLifetime: Duration,
-    failureLifetime: Duration = .seconds(15)
+    failureLifetime: Duration = .seconds(15),
+    operationLimiter: AsyncConcurrencyLimiter? = nil
   ) {
     self.configuration = configuration
     self.session = session
@@ -126,6 +128,7 @@ public struct BluemojiCatalog: Sendable {
       && recordCacheLimit == 128
       && recordLifetime == .seconds(30)
       && failureLifetime == .seconds(15)
+      && operationLimiter == nil
     self.caches =
       usesSharedCaches
       ? .shared
@@ -133,6 +136,7 @@ public struct BluemojiCatalog: Sendable {
         recordCacheLimit: recordCacheLimit,
         recordLifetime: recordLifetime,
         failureLifetime: failureLifetime)
+    self.operationLimiter = operationLimiter
   }
 
   /// An empty query browses the requested account, or weekly trending items.
@@ -273,21 +277,35 @@ public struct BluemojiCatalog: Sendable {
     }
   }
 
+  func pendingVerificationWaiterCount(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> Int {
+    let lookup = Lookup(
+      host: configuration.host, did: did, name: name, key: record?.uri.recordKey ?? name)
+    return await caches.records.waiterCount(for: lookup)
+  }
+
   private func resolve(
     did: String, name: String, key: String, allowAdult: Bool, requireConcreteDID: Bool = false
   ) async throws -> BluemojiItem {
     let lookup = Lookup(host: configuration.host, did: did, name: name, key: key)
     let resolved = try await caches.records.value(for: lookup) {
-      let output: BlueMojiCollectionGetItem.Output = try await read(
-        BlueMojiCollectionGetItem.typeIdentifier,
-        ["repo": did, "name": Self.lookupName(name, key: key)],
-        maximumBytes: Self.maximumVerificationBytes)
-      let hasConcreteDID = output.item.did != nil
-      guard !requireConcreteDID || hasConcreteDID,
-        let item = BluemojiItem(output.item, host: configuration.host),
-        output.uri == item.reference.uri, item.did == did, item.name == name
-      else { throw BluemojiError.unavailable }
-      return ResolvedRecord(item: item, hasConcreteDID: hasConcreteDID)
+      let loadRecord: @Sendable () async throws -> ResolvedRecord = {
+        let output: BlueMojiCollectionGetItem.Output = try await read(
+          BlueMojiCollectionGetItem.typeIdentifier,
+          ["repo": did, "name": Self.lookupName(name, key: key)],
+          maximumBytes: Self.maximumVerificationBytes)
+        let hasConcreteDID = output.item.did != nil
+        guard !requireConcreteDID || hasConcreteDID,
+          let item = BluemojiItem(output.item, host: configuration.host),
+          output.uri == item.reference.uri, item.did == did, item.name == name
+        else { throw BluemojiError.unavailable }
+        return ResolvedRecord(item: item, hasConcreteDID: hasConcreteDID)
+      }
+      if let operationLimiter {
+        return try await operationLimiter.withPermit(loadRecord)
+      }
+      return try await loadRecord()
     }
     guard !requireConcreteDID || resolved.hasConcreteDID,
       allowAdult || !resolved.item.adultOnly

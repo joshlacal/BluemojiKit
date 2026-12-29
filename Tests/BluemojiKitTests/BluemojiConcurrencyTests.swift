@@ -61,7 +61,10 @@ struct BluemojiConcurrencyTests {
         })
     }
 
-    try await Task.sleep(for: .milliseconds(20))
+    let waitersQueued = try await Self.waitUntil {
+      limiter.pendingWaiterCount == 6
+    }
+    try #require(waitersQueued)
     for task in cancelledTasks {
       task.cancel()
     }
@@ -69,6 +72,7 @@ struct BluemojiConcurrencyTests {
       let wasCancelled = await task.value
       #expect(wasCancelled)
     }
+    #expect(limiter.pendingWaiterCount == 0)
     #expect(queuedEntered.withLock { $0 } == 0)
 
     // Release both original permits and verify full capacity (2) is available simultaneously.
@@ -111,9 +115,10 @@ struct BluemojiConcurrencyTests {
       }
     }
 
-    while active.withLock({ $0 }) < 2 {
-      try await Task.sleep(for: .milliseconds(5))
+    let workersBlocked = try await Self.waitUntil {
+      active.withLock { $0 } >= 2
     }
+    try #require(workersBlocked)
 
     // While all forge workers are synchronously blocked, unrelated tasks on Swift's
     // cooperative thread pool must continue executing promptly.
@@ -143,5 +148,20 @@ struct BluemojiConcurrencyTests {
     #expect(Set(results) == Set(0..<4))
     #expect(maxActive.withLock { $0 } == 2)
     #expect(!timedOut.withLock { $0 })
+  }
+
+  private static func waitUntil(
+    timeout: Duration = .seconds(5),
+    pollInterval: Duration = .milliseconds(5),
+    _ condition: @Sendable () -> Bool
+  ) async throws -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while !condition() {
+      if ContinuousClock.now >= deadline {
+        return false
+      }
+      try await Task.sleep(for: pollInterval)
+    }
+    return true
   }
 }
