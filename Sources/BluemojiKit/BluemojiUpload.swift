@@ -475,6 +475,28 @@ extension BluemojiCatalog {
     return edges
   }
 
+  /// Select the largest candidate edge from `target` down to `floor` whose
+  /// encoded payload fits within `limit`. Because PNG compression size is not
+  /// guaranteed to be monotonic with pixel dimensions, candidates are evaluated
+  /// in descending order so the first fitting candidate is always the largest.
+  static func selectLargestFittingPNG(
+    target: Int,
+    floor: Int,
+    limit: Int,
+    beforePass: () throws -> Void = {},
+    render: (Int) throws -> Data
+  ) throws -> Data {
+    let candidates = [target] + candidateEdges(from: target, floor: floor)
+    for candidate in candidates {
+      try beforePass()
+      let data = try render(candidate)
+      if data.count <= limit {
+        return data
+      }
+    }
+    throw BluemojiError.tooLarge
+  }
+
   /// Downsample first to bound working memory. Redrawing onto a fresh canvas
   /// respects orientation, transparency, and wide-gamut Display P3 color while
   /// dropping all source metadata and avoiding upscaling smaller artwork.
@@ -514,35 +536,17 @@ extension BluemojiCatalog {
     let target = min(edge, longestEdge)
     let floor = min(target, minimumEdge)
 
-    // Fast path: try the full target edge first so images within budget finish in one pass.
-    onBeforePass?()
-    try checkCancellation(cancellation)
-    let initial = try renderPNG(image, edge: target, isOpaque: isOpaque)
-    if initial.count <= limit { return initial }
-    if target <= floor { throw BluemojiError.tooLarge }
-
-    // Binary search the descending candidate edge progression for the largest
-    // edge whose encoded size fits the byte budget.
-    let candidates = candidateEdges(from: target, floor: floor)
-    var low = 0
-    var high = candidates.count - 1
-    var best: Data?
-    while low <= high {
-      onBeforePass?()
-      try checkCancellation(cancellation)
-      let mid = low + (high - low) / 2
-      let data = try renderPNG(image, edge: candidates[mid], isOpaque: isOpaque)
-      if data.count <= limit {
-        best = data
-        high = mid - 1
-      } else {
-        low = mid + 1
-      }
-    }
-    if let best {
-      return best
-    }
-    throw BluemojiError.tooLarge
+    return try selectLargestFittingPNG(
+      target: target,
+      floor: floor,
+      limit: limit,
+      beforePass: {
+        onBeforePass?()
+        try checkCancellation(cancellation)
+      },
+      render: { candidate in
+        try renderPNG(image, edge: candidate, isOpaque: isOpaque)
+      })
   }
 
   private static func renderPNG(_ image: CGImage, edge: Int, isOpaque: Bool) throws -> Data {

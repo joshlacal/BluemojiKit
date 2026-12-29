@@ -797,14 +797,95 @@ struct BluemojiCatalogTests {
     #expect(
       [CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(adaptedImage.alphaInfo))
 
-    // Verify binary search chose the largest fitting candidate edge.
+    // Verify step-down chose the largest fitting candidate edge.
     if let chosenIndex = inlineCandidates.firstIndex(of: adaptedImage.width), chosenIndex > 0 {
-      let largerEdge = inlineCandidates[chosenIndex - 1]
-      #expect(throws: BluemojiError.tooLarge) {
-        _ = try BluemojiCatalog.png(
-          source, edge: largerEdge, minimumEdge: largerEdge, limit: limit)
+      for largerEdge in inlineCandidates[..<chosenIndex] {
+        #expect(throws: BluemojiError.tooLarge) {
+          _ = try BluemojiCatalog.png(
+            source, edge: largerEdge, minimumEdge: largerEdge, limit: limit)
+        }
       }
     }
+  }
+
+  @Test func stepDownSelectsLargestFittingCandidateOnNonmonotonicSizes() throws {
+    // Reproduces the non-monotonic PNG size progression where 80px fits (752 bytes),
+    // 72px exceeds the budget (857 bytes), and 64px fits (726 bytes).
+    let nonmonotonicSizes: [Int: Int] = [
+      80: 752,
+      72: 857,
+      64: 726,
+    ]
+    var evaluated = [Int]()
+    let selected = try BluemojiCatalog.selectLargestFittingPNG(
+      target: 510,
+      floor: 64,
+      limit: 752,
+      render: { edge in
+        evaluated.append(edge)
+        let size = nonmonotonicSizes[edge] ?? 1000
+        return Data(repeating: UInt8(edge & 0xFF), count: size)
+      })
+    #expect(selected.count == 752)
+    #expect(evaluated.last == 80)
+    #expect(evaluated == [510, 432, 368, 312, 264, 224, 192, 160, 136, 112, 96, 80])
+
+    // A fitting candidate above an oversized floor must still be selected instead of
+    // throwing BluemojiError.tooLarge.
+    let oversizedFloorSizes: [Int: Int] = [
+      80: 752,
+      72: 857,
+      64: 900,
+    ]
+    var oversizedFloorEvaluated = [Int]()
+    let aboveOversizedFloor = try BluemojiCatalog.selectLargestFittingPNG(
+      target: 510,
+      floor: 64,
+      limit: 752,
+      render: { edge in
+        oversizedFloorEvaluated.append(edge)
+        let size = oversizedFloorSizes[edge] ?? 1000
+        return Data(repeating: UInt8(edge & 0xFF), count: size)
+      })
+    #expect(aboveOversizedFloor.count == 752)
+    #expect(oversizedFloorEvaluated.last == 80)
+
+    // With multiple non-monotonic dips, the largest fitting candidate is chosen first.
+    let multiDipSizes: [Int: Int] = [
+      128: 900,
+      112: 480,
+      96: 700,
+      80: 450,
+      72: 600,
+      32: 650,
+    ]
+    var multiDipEvaluated = [Int]()
+    let largestDip = try BluemojiCatalog.selectLargestFittingPNG(
+      target: 128,
+      floor: 32,
+      limit: 500,
+      render: { edge in
+        multiDipEvaluated.append(edge)
+        let size = multiDipSizes[edge] ?? 700
+        return Data(repeating: UInt8(edge & 0xFF), count: size)
+      })
+    #expect(largestDip.count == 480)
+    #expect(multiDipEvaluated == [128, 112])
+
+    // When every candidate including the floor exceeds the budget, throws tooLarge
+    // only after checking all candidates down to the floor.
+    var allOversizedEvaluated = [Int]()
+    #expect(throws: BluemojiError.tooLarge) {
+      _ = try BluemojiCatalog.selectLargestFittingPNG(
+        target: 128,
+        floor: 32,
+        limit: 500,
+        render: { edge in
+          allOversizedEvaluated.append(edge)
+          return Data(repeating: 0, count: 501)
+        })
+    }
+    #expect(allOversizedEvaluated == [128, 112, 96, 80, 72, 64, 56, 48, 40, 32])
   }
 
   @Test func stepDownExactFloorFitAndFloorFailureThrowsTooLarge() throws {
