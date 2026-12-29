@@ -278,6 +278,14 @@ public struct BluemojiCatalog: Sendable {
     }
   }
 
+  func pendingVerificationWaiterCount(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> Int {
+    let lookup = Lookup(
+      host: configuration.host, did: did, name: name, key: record?.uri.recordKey ?? name)
+    return await caches.records.waiterCount(for: lookup)
+  }
+
   private func resolve(
     did: String, name: String, key: String, allowAdult: Bool, requireConcreteDID: Bool = false
   ) async throws -> BluemojiItem {

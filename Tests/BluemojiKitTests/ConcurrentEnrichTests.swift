@@ -157,6 +157,19 @@ private final class BatchCancelURLProtocol: URLProtocol {
     proto?.deliverGetItem(name: name)
   }
 
+  static func deliverAllHeld() {
+    let held: [(String, BatchCancelURLProtocol)] = {
+      lock.lock()
+      defer { lock.unlock() }
+      let entries = Array(heldProtocols)
+      heldProtocols.removeAll()
+      return entries
+    }()
+    for (name, proto) in held {
+      proto.deliverGetItem(name: name)
+    }
+  }
+
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -369,6 +382,21 @@ struct ConcurrentEnrichTests {
     return (text, facets)
   }
 
+  private static func waitUntil(
+    timeout: Duration = .seconds(5),
+    pollInterval: Duration = .milliseconds(5),
+    _ condition: @Sendable () async -> Bool
+  ) async throws -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while !(await condition()) {
+      if ContinuousClock.now >= deadline {
+        return false
+      }
+      try await Task.sleep(for: pollInterval)
+    }
+    return true
+  }
+
   @Test("multiple distinct claims resolve concurrently and deduplicate repeated keys")
   func concurrentMultiEmojiEnrichment() async {
     ConcurrentEnrichURLProtocol.reset(barrierCount: 4)
@@ -403,6 +431,7 @@ struct ConcurrentEnrichTests {
     config.protocolClasses = [BatchCancelURLProtocol.self]
     let session = URLSession(configuration: config)
     defer {
+      BatchCancelURLProtocol.deliverAllHeld()
       session.invalidateAndCancel()
       BatchCancelURLProtocol.reset()
     }
@@ -418,15 +447,23 @@ struct ConcurrentEnrichTests {
       await renderer.enrich(
         AttributedString(post1Text), text: post1Text, facets: post1Facets, allowAdult: false)
     }
-    while BatchCancelURLProtocol.heldStarted.withLock({ $0 }) < 4 {
-      try await Task.sleep(for: .milliseconds(5))
+    defer { post1Task.cancel() }
+
+    let started = try await Self.waitUntil {
+      BatchCancelURLProtocol.heldStarted.withLock { $0 } >= 4
     }
+    try #require(started)
 
     let post2Task = Task {
       await renderer.enrich(
         AttributedString(post2Text), text: post2Text, facets: [post2Facet], allowAdult: false)
     }
-    try await Task.sleep(for: .milliseconds(20))
+    defer { post2Task.cancel() }
+
+    let coalesced = try await Self.waitUntil {
+      await renderer.pendingVerificationWaiterCount(did: EnrichTests.did, name: ":b1:") >= 2
+    }
+    try #require(coalesced)
 
     post1Task.cancel()
     let post1Result = await post1Task.value

@@ -380,6 +380,12 @@ public actor BluemojiRenderer {
       animated128CID: parsed?.animated128?.string)
   }
 
+  nonisolated func pendingVerificationWaiterCount(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> Int {
+    await catalog.pendingVerificationWaiterCount(did: did, name: name, record: record)
+  }
+
   // MARK: Glyph
 
   nonisolated func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
