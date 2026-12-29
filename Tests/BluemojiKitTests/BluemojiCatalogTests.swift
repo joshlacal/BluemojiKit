@@ -526,13 +526,37 @@ struct BluemojiCatalogTests {
       TestFixtures.makePNG(width: width, height: height, colorSpace: colorSpace, opaque: opaque))
   }
 
+  private actor UploadRecorder {
+    private(set) var payloads: [Data] = []
+    private(set) var widths: [Int] = []
+
+    @discardableResult
+    func record(_ data: Data, width: Int? = nil) -> Int {
+      payloads.append(data)
+      if let width {
+        widths.append(width)
+      }
+      return payloads.count
+    }
+
+    func payload(width targetWidth: Int) throws -> Data? {
+      for data in payloads {
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        if image.width == targetWidth {
+          return data
+        }
+      }
+      return nil
+    }
+  }
+
   @Test(arguments: [true, false], [false, true])
   func upload(sticker: Bool, adultOnly: Bool) async throws {
     let largeSource = try Self.makePNG(
       width: 640, height: 640, colorSpace: try #require(CGColorSpace(name: CGColorSpace.sRGB)),
       opaque: false)
-    var sizes: [Int] = []
-    var sent = [Data]()
+    let recorder = UploadRecorder()
     let client = catalog(host: "upload.test")
     let item = try await client.publish(
       did: Self.did, name: " :TEST1: ", alt: " Blue dot ", imageData: largeSource,
@@ -540,8 +564,7 @@ struct BluemojiCatalogTests {
       uploadBlob: { data in
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
-        sizes.append(image.width)
-        sent.append(data)
+        await recorder.record(data, width: image.width)
         let cid =
           image.width == 128
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
@@ -562,7 +585,7 @@ struct BluemojiCatalogTests {
         return try .init(
           uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    #expect(sizes == (sticker ? [128, 512] : [128]))
+    #expect(await recorder.widths.sorted() == (sticker ? [128, 512] : [128]))
     #expect((item.stickerEmbed != nil) == sticker)
     #expect(item.adultOnly == adultOnly)
     #expect(item.uri == Self.uri)
@@ -572,30 +595,31 @@ struct BluemojiCatalogTests {
     #expect(BluemojiFacet.claims(in: [facet], allowAdult: false).isEmpty == adultOnly)
     #expect(BluemojiFacet.claims(in: [facet], allowAdult: true).count == 1)
     let inline = try await client.imageData(for: item)
-    #expect(inline == sent.first)
+    #expect(inline == (try #require(try await recorder.payload(width: 128))))
     if sticker {
       let large = try await client.imageData(for: item, sticker: true)
-      #expect(large == sent.last)
+      #expect(large == (try #require(try await recorder.payload(width: 512))))
     }
   }
 
   @Test func preservesSmallArtwork() async throws {
     let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let smallIcon = try Self.makePNG(width: 48, height: 32, colorSpace: srgb, opaque: false)
-    var sent = [Data]()
+    let recorder = UploadRecorder()
     let client = catalog(host: "small.test")
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Small icon", imageData: smallIcon, sticker: true,
       uploadBlob: { data in
-        sent.append(data)
+        let count = await recorder.record(data)
         let cid =
-          sent.count == 1
+          count == 1
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
+    let sent = await recorder.payloads
     try #require(sent.count == 2)
     for data in sent {
       let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
@@ -605,60 +629,60 @@ struct BluemojiCatalogTests {
     }
 
     // A 128×128 source stays 128×128 for stickers instead of upscaling to 512×512.
-    var stickerSizes = [Int]()
+    let stickerRecorder = UploadRecorder()
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Blue dot", imageData: EnrichTests.samplePNG(),
       sticker: true,
       uploadBlob: { data in
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
-        stickerSizes.append(image.width)
+        let count = await stickerRecorder.record(data, width: image.width)
         let cid =
-          stickerSizes.count == 1
+          count == 1
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    #expect(stickerSizes == [128, 128])
+    #expect(await stickerRecorder.widths == [128, 128])
   }
 
   @Test func stripsUnusedAlphaFromOpaqueImages() async throws {
     let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let opaqueRGBA = try Self.makePNG(width: 64, height: 64, colorSpace: srgb, opaque: true)
-    var sentOpaque: Data?
+    let opaqueRecorder = UploadRecorder()
     let client = catalog(host: "opaque.test")
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Opaque square", imageData: opaqueRGBA, sticker: false,
       uploadBlob: { data in
-        sentOpaque = data
+        await opaqueRecorder.record(data)
         return Blob(
           ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    let opaqueData = try #require(sentOpaque)
+    let opaqueData = try #require(await opaqueRecorder.payloads.first)
     let opaqueSource = try #require(CGImageSourceCreateWithData(opaqueData as CFData, nil))
     let opaqueProps = CGImageSourceCopyPropertiesAtIndex(opaqueSource, 0, nil) as? [CFString: Any]
     let opaqueImage = try #require(CGImageSourceCreateImageAtIndex(opaqueSource, 0, nil))
     #expect((opaqueProps?[kCGImagePropertyHasAlpha] as? Bool) != true)
     #expect([CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(opaqueImage.alphaInfo))
 
-    var sentTransparent: Data?
+    let transparentRecorder = UploadRecorder()
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Transparent circle", imageData: EnrichTests.samplePNG(),
       sticker: false,
       uploadBlob: { data in
-        sentTransparent = data
+        await transparentRecorder.record(data)
         return Blob(
           ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    let transparentData = try #require(sentTransparent)
+    let transparentData = try #require(await transparentRecorder.payloads.first)
     let transparentSource = try #require(
       CGImageSourceCreateWithData(transparentData as CFData, nil))
     let transparentProps =
@@ -669,19 +693,19 @@ struct BluemojiCatalogTests {
   @Test func preservesDisplayP3ColorSpace() async throws {
     let displayP3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
     let p3Data = try Self.makePNG(width: 64, height: 64, colorSpace: displayP3, opaque: true)
-    var sentP3: Data?
+    let p3Recorder = UploadRecorder()
     let client = catalog(host: "p3.test")
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Wide gamut", imageData: p3Data, sticker: false,
       uploadBlob: { data in
-        sentP3 = data
+        await p3Recorder.record(data)
         return Blob(
           ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    let encodedP3 = try #require(sentP3)
+    let encodedP3 = try #require(await p3Recorder.payloads.first)
     let p3Source = try #require(CGImageSourceCreateWithData(encodedP3 as CFData, nil))
     let p3Image = try #require(CGImageSourceCreateImageAtIndex(p3Source, 0, nil))
     #expect(p3Image.colorSpace?.model == .rgb)
@@ -689,18 +713,18 @@ struct BluemojiCatalogTests {
 
     let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let srgbData = try Self.makePNG(width: 64, height: 64, colorSpace: srgb, opaque: true)
-    var sentSRGB: Data?
+    let srgbRecorder = UploadRecorder()
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Standard gamut", imageData: srgbData, sticker: false,
       uploadBlob: { data in
-        sentSRGB = data
+        await srgbRecorder.record(data)
         return Blob(
           ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    let encodedSRGB = try #require(sentSRGB)
+    let encodedSRGB = try #require(await srgbRecorder.payloads.first)
     let srgbSource = try #require(CGImageSourceCreateWithData(encodedSRGB as CFData, nil))
     let srgbImage = try #require(CGImageSourceCreateImageAtIndex(srgbSource, 0, nil))
     #expect(srgbImage.colorSpace?.isWideGamutRGB != true)
@@ -840,32 +864,193 @@ struct BluemojiCatalogTests {
     try #require(CGImageDestinationFinalize(encoder))
     #expect(raw.length > 512_000)
 
-    var sent = [Data]()
+    let recorder = UploadRecorder()
     let client = catalog(host: "photo.test")
     let item = try await client.publish(
       did: Self.did, name: "test1", alt: "Photo", imageData: raw as Data, sticker: true,
       uploadBlob: { data in
-        sent.append(data)
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        await recorder.record(data, width: image.width)
         let cid =
-          sent.count == 1
+          image.width <= 128
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
+    let sent = await recorder.payloads
     try #require(sent.count == 2)
     #expect(item.stickerEmbed != nil)
-    #expect(sent[0].count <= 128_000)
-    #expect(sent[1].count <= 512_000)
-    let source = try #require(CGImageSourceCreateWithData(sent[1] as CFData, nil))
-    let sticker = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    let decoded = try sent.map { data -> (data: Data, image: CGImage) in
+      let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+      let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      return (data, image)
+    }
+    let ordered = decoded.sorted { $0.image.width < $1.image.width }
+    let inline = ordered[0]
+    let stickerPayload = ordered[1]
+    #expect(inline.data.count <= 128_000)
+    #expect(inline.image.width <= 128)
+    #expect(stickerPayload.data.count <= 512_000)
+    let sticker = stickerPayload.image
     #expect((352..<512).contains(sticker.width))
     #expect(sticker.height * 8 == sticker.width * 7)
     canvas.clear(CGRect(x: 0, y: 0, width: 512, height: 448))
     canvas.draw(sticker, in: CGRect(x: 0, y: 0, width: 512, height: 448))
     #expect(pixels[3] == 0)
     #expect(pixels[256 * 4 + 3] == 255)
+  }
+
+  @Test func stickerUploadsRunConcurrently() async throws {
+    actor Rendezvous {
+      private var arrived = 0
+      private var inFlight = 0
+      private var maxInFlight = 0
+      private var waiter: CheckedContinuation<Void, Never>?
+
+      func arrive() async {
+        arrived += 1
+        inFlight += 1
+        maxInFlight = max(maxInFlight, inFlight)
+        if arrived == 1 {
+          await withCheckedContinuation { continuation in
+            waiter = continuation
+          }
+        } else {
+          waiter?.resume()
+          waiter = nil
+        }
+      }
+
+      func leave() {
+        inFlight -= 1
+      }
+
+      func peakInFlight() -> Int {
+        maxInFlight
+      }
+    }
+
+    let largeSource = try Self.makePNG(
+      width: 640, height: 640, colorSpace: try #require(CGColorSpace(name: CGColorSpace.sRGB)),
+      opaque: false)
+    let rendezvous = Rendezvous()
+    let client = catalog(host: "concurrent.test")
+    let item = try await client.publish(
+      did: Self.did, name: "test1", alt: "Concurrent sticker", imageData: largeSource,
+      sticker: true,
+      uploadBlob: { data in
+        await rendezvous.arrive()
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        await rendezvous.leave()
+        let cid =
+          image.width == 128
+          ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    #expect(await rendezvous.peakInFlight() == 2)
+    #expect(item.stickerEmbed != nil)
+    #expect(item.uri == Self.uri)
+  }
+
+  @Test func stickerUploadFailureCancelsSiblingAndSkipsCreateRecord() async throws {
+    actor FailureGate {
+      private var arrived = 0
+      private var firstWaiting = false
+      private var firstWaitingWaiters: [CheckedContinuation<Void, Never>] = []
+      private var siblingCancelled = false
+      private var cancelWaiter: CheckedContinuation<Void, Error>?
+      private var createRecordCalled = false
+
+      func nextRole() -> Int {
+        arrived += 1
+        return arrived
+      }
+
+      private func suspendUntilCancelled() async throws {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          firstWaiting = true
+          let waiters = firstWaitingWaiters
+          firstWaitingWaiters.removeAll()
+          for waiter in waiters {
+            waiter.resume()
+          }
+          if Task.isCancelled || siblingCancelled {
+            siblingCancelled = true
+            continuation.resume(throwing: CancellationError())
+          } else {
+            cancelWaiter = continuation
+          }
+        }
+      }
+
+      func waitUntilCancelled() async throws {
+        try await withTaskCancellationHandler {
+          try await self.suspendUntilCancelled()
+        } onCancel: {
+          Task { await self.markCancelled() }
+        }
+      }
+
+      func waitForFirstToBlock() async {
+        if firstWaiting { return }
+        await withCheckedContinuation { firstWaitingWaiters.append($0) }
+      }
+
+      private func markCancelled() {
+        siblingCancelled = true
+        let pending = cancelWaiter
+        cancelWaiter = nil
+        pending?.resume(throwing: CancellationError())
+      }
+
+      func recordCreateRecordCall() {
+        createRecordCalled = true
+      }
+
+      func wasSiblingCancelled() -> Bool {
+        siblingCancelled
+      }
+
+      func wasCreateRecordCalled() -> Bool {
+        createRecordCalled
+      }
+    }
+
+    let largeSource = try Self.makePNG(
+      width: 640, height: 640, colorSpace: try #require(CGColorSpace(name: CGColorSpace.sRGB)),
+      opaque: false)
+    let gate = FailureGate()
+    let client = catalog(host: "cancel.test")
+    await #expect(throws: BluemojiError.rateLimited) {
+      _ = try await client.publish(
+        did: Self.did, name: "test1", alt: "Cancelled sticker", imageData: largeSource,
+        sticker: true,
+        uploadBlob: { data in
+          if await gate.nextRole() == 1 {
+            try await gate.waitUntilCancelled()
+            return Blob(
+              ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+          }
+          await gate.waitForFirstToBlock()
+          throw BluemojiError.rateLimited
+        },
+        createRecord: { _ in
+          await gate.recordCreateRecordCall()
+          Issue.record("Unexpected createRecord after failed blob upload")
+          return try .init(
+            uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+        })
+    }
+    #expect(await gate.wasSiblingCancelled())
+    #expect(await gate.wasCreateRecordCalled() == false)
   }
 
   @Test func trendingErrorsStayDistinctFromEmptyResults() async throws {
