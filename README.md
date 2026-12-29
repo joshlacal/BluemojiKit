@@ -76,16 +76,18 @@ Read the [published API reference](https://joshlacal.github.io/BluemojiKit/). To
 
 ## Formatting and git hooks
 
-Enable the repository pre-commit hook to run `swift format lint --strict` on staged Swift files before committing:
+Install or safely chain the repository pre-commit hook to run `swift format lint --strict` on staged Swift index content before committing without overwriting `core.hooksPath`:
 
 ```bash
-git config core.hooksPath .githooks
+bash Scripts/install-hooks.sh
 ```
+
+The installer detects any existing `core.hooksPath` or local `.git/hooks/pre-commit` hook, chains `.githooks/pre-commit` without overwriting it, and is safe to run multiple times.
 
 To auto-format files locally using `.swift-format`:
 
 ```bash
-swift format format --in-place Package.swift Sources Tests
+swift format format --in-place --configuration .swift-format Package.swift Sources Tests
 ```
 
 ## License
