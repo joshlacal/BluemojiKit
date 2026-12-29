@@ -1749,15 +1749,24 @@ struct BluemojiCatalogTests {
       #expect(BluemojiItem(view, host: badHost) == nil)
     }
 
-    // Invalid CID path segments in secondary inline or sticker fields fail decoding or init?.
+    // Invalid CID path segments are never retained: sole invalid inline formats fail init?,
+    // while invalid optional secondary inline or sticker fields are stripped during decode.
     for badCID in ["../secret", "a/b", "a?x=1", "a#frag"] {
-      let badInlineItem = (try? Self.makeItemView(png128: badCID, webp128: EnrichTests.webpCID))
+      let onlyBadInline = (try? Self.makeItemView(png128: badCID))
         .flatMap { BluemojiItem($0, host: validHost) }
-      #expect(badInlineItem == nil)
+      #expect(onlyBadInline == nil)
 
-      let badStickerItem = (try? Self.makeItemView(png128: Self.asset, png512: badCID))
-        .flatMap { BluemojiItem($0, host: validHost) }
-      #expect(badStickerItem == nil)
+      let degradedInline = try #require(
+        (try? Self.makeItemView(png128: badCID, webp128: EnrichTests.webpCID))
+          .flatMap { BluemojiItem($0, host: validHost) })
+      #expect(degradedInline.imageURL.path == "/img/\(Self.did)/\(EnrichTests.webpCID)")
+      #expect(degradedInline.staticImageURL.path == "/img/\(Self.did)/\(EnrichTests.webpCID)")
+
+      let degradedSticker = try #require(
+        (try? Self.makeItemView(png128: Self.asset, png512: badCID))
+          .flatMap { BluemojiItem($0, host: validHost) })
+      #expect(degradedSticker.stickerURL == nil)
+      #expect(degradedSticker.staticStickerURL == nil)
     }
 
     let item = try #require(BluemojiItem(view, host: validHost))
@@ -1798,12 +1807,34 @@ struct BluemojiCatalogTests {
       }
     }
 
-    let invalidCIDDraft = encodedJSON.replacingOccurrences(
+    let invalidThumbnailDraft = encodedJSON.replacingOccurrences(
+      of: #""thumbnail":"\#(EnrichTests.webpCID)""#,
+      with: #""thumbnail":"../escape""#)
+    #expect(invalidThumbnailDraft != encodedJSON)
+    #expect(throws: Error.self) {
+      _ = try JSONDecoder().decode(BluemojiItem.self, from: Data(invalidThumbnailDraft.utf8))
+    }
+
+    // Corrupting every inline CID leaves no valid inline formats and fails decoding.
+    let allInvalidInlineDraft =
+      encodedJSON
+      .replacingOccurrences(of: #""png_128":"\#(Self.asset)""#, with: #""png_128":"../escape""#)
+      .replacingOccurrences(
+        of: #""webp_128":"\#(EnrichTests.webpCID)""#, with: #""webp_128":"../escape""#
+      )
+      .replacingOccurrences(of: #""gif_128":"\#(gif128)""#, with: #""gif_128":"../escape""#)
+    #expect(allInvalidInlineDraft != encodedJSON)
+    #expect(throws: DecodingError.self) {
+      _ = try JSONDecoder().decode(BluemojiItem.self, from: Data(allInvalidInlineDraft.utf8))
+    }
+
+    // Corrupting one optional inline CID strips that format without exposing the bad path.
+    let degradedDraftJSON = encodedJSON.replacingOccurrences(
       of: #""png_128":"\#(Self.asset)""#,
       with: #""png_128":"../escape""#)
-    #expect(invalidCIDDraft != encodedJSON)
-    #expect(throws: Error.self) {
-      _ = try JSONDecoder().decode(BluemojiItem.self, from: Data(invalidCIDDraft.utf8))
-    }
+    #expect(degradedDraftJSON != encodedJSON)
+    let degradedDraft = try JSONDecoder().decode(
+      BluemojiItem.self, from: Data(degradedDraftJSON.utf8))
+    #expect(degradedDraft.staticImageURL.path == "/img/\(Self.did)/\(EnrichTests.webpCID)")
   }
 }
