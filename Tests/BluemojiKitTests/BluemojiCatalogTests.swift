@@ -319,6 +319,7 @@ struct BluemojiCatalogTests {
       }
       return (200, Data("{\"items\":[\(fixture)]}".utf8), nil)
     case "blue.moji.collection.getItem":
+      if url.host == "unindexed.test" { return (404, Data(), nil) }
       if query("name") == ":é+b:", query("repo") == did {
         let item = fixture.replacingOccurrences(of: ":test1:", with: ":é+b:")
         return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8), nil)
@@ -352,7 +353,7 @@ struct BluemojiCatalogTests {
       )
     case asset:
       switch url.host {
-      case "upload.test":
+      case "upload.test", "unindexed.test":
         return (404, Data(), nil)
       case "large.test":
         return (200, Data(count: 512_001), ["Content-Type": "image/png"])
@@ -736,8 +737,8 @@ struct BluemojiCatalogTests {
     let adaptedImage = try #require(CGImageSourceCreateImageAtIndex(adaptedSource, 0, nil))
     #expect((32..<128).contains(adaptedImage.width))
 
-    // An impossibly small budget still throws BluemojiError.tooLarge after hitting the floor.
-    #expect(throws: BluemojiError.tooLarge) {
+    // An impossibly small budget throws encodedImageTooLarge after hitting the floor.
+    #expect(throws: BluemojiError.encodedImageTooLarge(limitBytes: 512)) {
       _ = try BluemojiCatalog.png(source, edge: 128, minimumEdge: 32, limit: 512)
     }
   }
@@ -1060,6 +1061,63 @@ struct BluemojiCatalogTests {
     TestFixtures.sampleImage(type: .tiff, width: 16, height: 16, red: 0.2, green: 0.6, blue: 0.3)
   }
 
+  private static func makeSolidImage(red: CGFloat, green: CGFloat, blue: CGFloat) throws -> CGImage
+  {
+    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let context = try #require(
+      CGContext(
+        data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+        bitmapInfo: format))
+    context.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+    return try #require(context.makeImage())
+  }
+
+  private static func makeTwoFrameGIF() throws -> Data {
+    let out = NSMutableData()
+    let dest = try #require(
+      CGImageDestinationCreateWithData(out, UTType.gif.identifier as CFString, 2, nil))
+    let gifProps =
+      [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary
+    CGImageDestinationSetProperties(dest, gifProps)
+    let frameProps =
+      [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.1]] as CFDictionary
+    CGImageDestinationAddImage(
+      dest, try makeSolidImage(red: 1, green: 0, blue: 0), frameProps)
+    CGImageDestinationAddImage(
+      dest, try makeSolidImage(red: 0, green: 1, blue: 0), frameProps)
+    try #require(CGImageDestinationFinalize(dest))
+    return out as Data
+  }
+
+  private static func makeTwoFrameAPNG() throws -> Data {
+    let out = NSMutableData()
+    let dest = try #require(
+      CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 2, nil))
+    let pngProps =
+      [kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGLoopCount: 0]] as CFDictionary
+    CGImageDestinationSetProperties(dest, pngProps)
+    let frameProps =
+      [kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGDelayTime: 0.1]] as CFDictionary
+    CGImageDestinationAddImage(
+      dest, try makeSolidImage(red: 1, green: 0, blue: 0), frameProps)
+    CGImageDestinationAddImage(
+      dest, try makeSolidImage(red: 0, green: 1, blue: 0), frameProps)
+    try #require(CGImageDestinationFinalize(dest))
+    return out as Data
+  }
+
+  private static func makeTwoFrameWebP() throws -> Data {
+    // 16×16 lossless animated WebP with 2 frames: frame 0 solid red, frame 1 solid green.
+    let base64 = [
+      "UklGRoQAAABXRUJQVlA4WAoAAAACAAAADwAADwAAQU5JTQYAAAAAAAAAAABBTk1G",
+      "KAAAAAAAAAAAAA8AAA8AAGQAAAJWUDhMDwAAAC8PwAMABxD9j/4HIqL/AQBBTk1G",
+      "KAAAAAAAAAAAAA8AAA8AAGQAAABWUDhMDwAAAC8PwAMAB9D/iP4HIqL/AQA=",
+    ].joined()
+    return try #require(Data(base64Encoded: base64))
+  }
+
   @Test func validationBeforeNetwork() async throws {
     let noUpload: @Sendable (Data) async throws -> Blob = { _ in
       Issue.record("Unexpected upload")
@@ -1088,27 +1146,209 @@ struct BluemojiCatalogTests {
     for name in ["", "a:b", "ab--cd", ".bad", "bad-", String(repeating: "a", count: 65)] {
       #expect(throws: BluemojiError.self) { try BluemojiCatalog.alias(name) }
     }
+    await #expect(throws: BluemojiError.fileTooLarge) {
+      try await catalog().publish(
+        did: Self.did, name: "test1", alt: "image", imageData: Data(count: 32_000_001),
+        sticker: false,
+        uploadBlob: noUpload, createRecord: noCreate)
+    }
     await #expect(throws: BluemojiError.invalidImage) {
       try await catalog().publish(
         did: Self.did, name: "test1", alt: "image", imageData: Data(), sticker: false,
         uploadBlob: noUpload, createRecord: noCreate)
     }
-    for imageData in [
-      Self.pngHeader(width: 8193, height: 1), Self.pngHeader(width: 8000, height: 8000),
-    ] {
-      await #expect(throws: BluemojiError.tooLarge) {
-        try await catalog().publish(
-          did: Self.did, name: "test1", alt: "image", imageData: imageData, sticker: true,
-          uploadBlob: noUpload, createRecord: noCreate)
-      }
+    await #expect(throws: BluemojiError.imageDimensionsTooLarge) {
+      try await catalog().publish(
+        did: Self.did, name: "test1", alt: "image",
+        imageData: Self.pngHeader(width: 8193, height: 1), sticker: true,
+        uploadBlob: noUpload, createRecord: noCreate)
+    }
+    await #expect(throws: BluemojiError.imagePixelCountTooLarge) {
+      try await catalog().publish(
+        did: Self.did, name: "test1", alt: "image",
+        imageData: Self.pngHeader(width: 8000, height: 8000), sticker: true,
+        uploadBlob: noUpload, createRecord: noCreate)
     }
     let tiff = Self.makeSampleTIFF()
-    await #expect(throws: BluemojiError.invalidImage) {
+    await #expect(throws: BluemojiError.unsupportedImageFormat) {
       try await catalog().publish(
         did: Self.did, name: "test1", alt: "image", imageData: tiff, sticker: false,
         uploadBlob: noUpload, createRecord: noCreate)
     }
   }
+
+  @Test func multiFrameImagesRequireStaticFrameFallback() async throws {
+    let noUpload: @Sendable (Data) async throws -> Blob = { _ in
+      Issue.record("Unexpected upload")
+      throw BluemojiError.uploadFailed
+    }
+    let noCreate:
+      @Sendable (ComAtprotoRepoCreateRecord.Input) async throws -> ComAtprotoRepoCreateRecord.Output =
+        { _ in
+          Issue.record("Unexpected create")
+          throw BluemojiError.uploadFailed
+        }
+
+    let samples: [(String, Data)] = [
+      ("GIF", try Self.makeTwoFrameGIF()),
+      ("APNG", try Self.makeTwoFrameAPNG()),
+      ("WebP", try Self.makeTwoFrameWebP()),
+    ]
+
+    for (_, imageData) in samples {
+      let source = try #require(CGImageSourceCreateWithData(imageData as CFData, nil))
+      #expect(CGImageSourceGetCount(source) == 2)
+
+      await #expect(throws: BluemojiError.animatedImageUnsupported) {
+        try await catalog().publish(
+          did: Self.did, name: "test1", alt: "Animated", imageData: imageData, sticker: false,
+          uploadBlob: noUpload, createRecord: noCreate)
+      }
+
+      var uploaded = [Data]()
+      let item = try await catalog(host: "unindexed.test").publish(
+        did: Self.did, name: "test1", alt: "Animated", imageData: imageData, sticker: false,
+        allowStaticFrameFallback: true,
+        uploadBlob: { data in
+          uploaded.append(data)
+          return Blob(
+            ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+        },
+        createRecord: { _ in
+          try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+        })
+      #expect(item.uri == Self.uri)
+      let pngData = try #require(uploaded.first)
+      let uploadedSource = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+      #expect(CGImageSourceGetType(uploadedSource) as String? == UTType.png.identifier)
+      #expect(CGImageSourceGetCount(uploadedSource) == 1)
+      let uploadedImage = try #require(CGImageSourceCreateImageAtIndex(uploadedSource, 0, nil))
+      let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+      let format =
+        CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+      let context = try #require(
+        CGContext(
+          data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: space,
+          bitmapInfo: format))
+      context.draw(uploadedImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+      let pixel = try #require(context.data).assumingMemoryBound(to: UInt8.self)
+      // Frame 0 is red; frame 1 is green. Confirm frame 0 was flattened.
+      #expect(pixel[0] > 200)
+      #expect(pixel[1] < 50)
+    }
+  }
+
+  @Test func validationErrorDescriptionsExplainLimits() throws {
+    let animated = try #require(BluemojiError.animatedImageUnsupported.errorDescription)
+    #expect(animated.localizedCaseInsensitiveContains("animated"))
+
+    let unsupported = try #require(BluemojiError.unsupportedImageFormat.errorDescription)
+    for format in ["PNG", "JPEG", "HEIC", "WebP", "GIF"] {
+      #expect(unsupported.contains(format))
+    }
+
+    let alt = try #require(BluemojiError.altTooLong.errorDescription)
+    #expect(alt.contains("1,000"))
+    #expect(alt.contains("3,000"))
+    #expect(alt.contains("UTF-8"))
+
+    let fileLimit = try #require(BluemojiError.fileTooLarge.errorDescription)
+    #expect(fileLimit.contains("32 MB"))
+
+    let edgeLimit = try #require(BluemojiError.imageDimensionsTooLarge.errorDescription)
+    #expect(edgeLimit.contains("8,192"))
+
+    let pixelLimit = try #require(BluemojiError.imagePixelCountTooLarge.errorDescription)
+    #expect(pixelLimit.contains("50"))
+
+    let inlineLimit = try #require(
+      BluemojiError.encodedImageTooLarge(limitBytes: 128_000).errorDescription)
+    #expect(inlineLimit.contains("128 KB"))
+
+    let stickerLimit = try #require(
+      BluemojiError.encodedImageTooLarge(limitBytes: 512_000).errorDescription)
+    #expect(stickerLimit.contains("512 KB"))
+
+    let customLimit = try #require(
+      BluemojiError.encodedImageTooLarge(limitBytes: 512).errorDescription)
+    #expect(customLimit.contains("512 bytes"))
+  }
+
+  @Test func publishSeedsRecordsForImmediateItemAndStickerReads() async throws {
+    let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let sourcePNG = try Self.makePNG(width: 256, height: 256, colorSpace: srgb, opaque: false)
+
+    // Non-adult upload overwrites any prior 404 negative cache entry and serves item + sticker.
+    let client = catalog(host: "unindexed.test")
+    await #expect(throws: BluemojiError.unavailable) {
+      try await client.item(did: Self.did, name: ":test1:")
+    }
+    var sent = [Data]()
+    let uploaded = try await client.publish(
+      did: Self.did, name: "test1", alt: "Fresh sticker", imageData: sourcePNG, sticker: true,
+      adultOnly: false,
+      uploadBlob: { data in
+        sent.append(data)
+        let cid =
+          sent.count == 1
+          ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+
+    let resolvedItem = try await client.item(did: Self.did, name: ":test1:")
+    #expect(resolvedItem == uploaded)
+
+    let embed = try #require(uploaded.stickerEmbed)
+    let resolvedSticker = try await client.sticker(from: embed)
+    #expect(resolvedSticker == uploaded)
+
+    let stickerView = BlueMojiEmbedSticker.View(
+      sticker: .init(
+        fullsize: URI(uriString: "https://untrusted.example/fake"), name: uploaded.name,
+        record: uploaded.reference))
+    let resolvedStickerView = try await client.sticker(from: .record(stickerView))
+    #expect(resolvedStickerView == uploaded)
+
+    let inlineBytes = try await client.imageData(for: resolvedItem)
+    #expect(inlineBytes == sent.first)
+    let stickerBytes = try await client.imageData(for: resolvedSticker, sticker: true)
+    #expect(stickerBytes == sent.last)
+
+    // Adult-only upload still respects allowAdult filtering on cached records.
+    let adultClient = catalog(host: "unindexed.test")
+    var adultUploadCount = 0
+    let adultItem = try await adultClient.publish(
+      did: Self.did, name: "test1", alt: "Adult sticker", imageData: sourcePNG, sticker: true,
+      adultOnly: true,
+      uploadBlob: { data in
+        adultUploadCount += 1
+        let cid =
+          adultUploadCount == 1
+          ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    let adultEmbed = try #require(adultItem.stickerEmbed)
+
+    await #expect(throws: BluemojiError.unavailable) {
+      try await adultClient.item(did: Self.did, name: ":test1:", allowAdult: false)
+    }
+    let allowedAdultItem = try await adultClient.item(
+      did: Self.did, name: ":test1:", allowAdult: true)
+    #expect(allowedAdultItem == adultItem)
+
+    await #expect(throws: BluemojiError.unavailable) {
+      try await adultClient.sticker(from: adultEmbed, allowAdult: false)
+    }
+    let allowedAdultSticker = try await adultClient.sticker(from: adultEmbed, allowAdult: true)
+    #expect(allowedAdultSticker == adultItem)
+  }
+
   @Test func defaultSessionIsIsolated() async {
     let defaultCatalog = BluemojiCatalog()
     let defaultRenderer = BluemojiRenderer()

@@ -23,10 +23,11 @@ extension BluemojiCatalog {
   /// server. The original file stays local. Only freshly rendered PNGs are sent.
   public func upload(
     client: ATProtoClient, did: String, name: String, alt: String, imageData: Data, sticker: Bool,
-    adultOnly: Bool = false
+    adultOnly: Bool = false, allowStaticFrameFallback: Bool = false
   ) async throws -> BluemojiItem {
     try await publish(
       did: did, name: name, alt: alt, imageData: imageData, sticker: sticker, adultOnly: adultOnly,
+      allowStaticFrameFallback: allowStaticFrameFallback,
       uploadBlob: { data in
         guard try await client.getDid() == did else { throw BluemojiError.accountChanged }
         let response: (responseCode: Int, data: ComAtprotoRepoUploadBlob.Output?)
@@ -124,6 +125,7 @@ extension BluemojiCatalog {
   func publish(
     did: String, name: String, alt: String, imageData: Data, sticker: Bool,
     adultOnly: Bool = false,
+    allowStaticFrameFallback: Bool = false,
     uploadBlob: (Data) async throws -> Blob,
     createRecord: (ComAtprotoRepoCreateRecord.Input) async throws ->
       ComAtprotoRepoCreateRecord.Output
@@ -137,14 +139,15 @@ extension BluemojiCatalog {
     else { throw BluemojiError.altTooLong }
     let key = try RecordKey(keyString: alias)
     let collection = try NSID(nsidString: BlueMojiCollectionItem.typeIdentifier)
-    guard imageData.count <= Self.maxUploadBytes else { throw BluemojiError.tooLarge }
+    guard imageData.count <= Self.maxUploadBytes else { throw BluemojiError.fileTooLarge }
     let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
     guard
       let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions as CFDictionary)
     else {
       throw BluemojiError.invalidImage
     }
-    try Self.validateImageSource(source, data: imageData)
+    try Self.validateImageSource(
+      source, data: imageData, allowStaticFrameFallback: allowStaticFrameFallback)
 
     // Decode once and check both renditions before any network calls.
     let decoded = try Self.thumbnail(source, edge: sticker ? 512 : 128)
@@ -200,11 +203,22 @@ extension BluemojiCatalog {
     return value
   }
 
-  private static func validateImageSource(_ source: CGImageSource, data: Data) throws {
-    guard let type = CGImageSourceGetType(source) as String?,
-      Self.allowedImageTypes.contains(type),
-      CGImageSourceGetCount(source) > 0
-    else { throw BluemojiError.invalidImage }
+  private static func validateImageSource(
+    _ source: CGImageSource, data: Data, allowStaticFrameFallback: Bool
+  ) throws {
+    guard let type = CGImageSourceGetType(source) as String? else {
+      throw BluemojiError.invalidImage
+    }
+    guard Self.allowedImageTypes.contains(type) else {
+      throw BluemojiError.unsupportedImageFormat
+    }
+    let frameCount = CGImageSourceGetCount(source)
+    guard frameCount > 0 else {
+      throw BluemojiError.invalidImage
+    }
+    if frameCount > 1 && !allowStaticFrameFallback {
+      throw BluemojiError.animatedImageUnsupported
+    }
     let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
     let metadata =
       CGImageSourceCopyPropertiesAtIndex(source, 0, options as CFDictionary)
@@ -223,11 +237,11 @@ extension BluemojiCatalog {
       throw BluemojiError.invalidImage
     }
     guard dimensions.width <= Self.maxUploadEdge, dimensions.height <= Self.maxUploadEdge else {
-      throw BluemojiError.tooLarge
+      throw BluemojiError.imageDimensionsTooLarge
     }
     let (pixels, overflow) = dimensions.width.multipliedReportingOverflow(by: dimensions.height)
     guard !overflow, pixels <= Self.maxUploadPixels else {
-      throw BluemojiError.tooLarge
+      throw BluemojiError.imagePixelCountTooLarge
     }
   }
 
@@ -298,7 +312,7 @@ extension BluemojiCatalog {
       try Task.checkCancellation()
       let data = try renderPNG(image, edge: target)
       if data.count <= limit { return data }
-      if target <= floor { throw BluemojiError.tooLarge }
+      if target <= floor { throw BluemojiError.encodedImageTooLarge(limitBytes: limit) }
       let stepped = Int((Double(target) * 0.85 / 8.0).rounded()) * 8
       target = max(floor, min(target - 1, stepped))
     }

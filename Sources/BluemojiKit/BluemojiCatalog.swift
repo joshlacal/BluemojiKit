@@ -10,8 +10,11 @@ public struct BluemojiPage: Sendable {
 }
 
 public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
-  case unavailable, invalidName, missingAlt, altTooLong, invalidImage, tooLarge, uploadFailed,
-    accountChanged
+  case unavailable, invalidName, missingAlt, altTooLong, invalidImage, unsupportedImageFormat,
+    animatedImageUnsupported, tooLarge, fileTooLarge, imageDimensionsTooLarge,
+    imagePixelCountTooLarge
+  case encodedImageTooLarge(limitBytes: Int)
+  case uploadFailed, accountChanged
   case unauthorized, duplicateName, rateLimited
   case serverError(statusCode: Int, reason: String?)
 
@@ -21,9 +24,20 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
     case .invalidName:
       "Use 1–64 letters (a–z), numbers, dots, underscores or hyphens. Start and end with a letter or number. Don’t use two hyphens in positions 3 and 4."
     case .missingAlt: "Add a description of your image."
-    case .altTooLong: "Keep your description to 1,000 characters or fewer."
+    case .altTooLong: "Keep your description to 1,000 characters and 3,000 UTF-8 bytes or fewer."
     case .invalidImage: "Choose a readable image."
+    case .unsupportedImageFormat:
+      "Unsupported image format. Choose a PNG, JPEG, HEIC, WebP, or GIF image."
+    case .animatedImageUnsupported:
+      "Animated images aren’t supported yet. Choose a still image."
     case .tooLarge: "This image is too large. Choose a smaller or simpler image."
+    case .fileTooLarge: "This image file is too large. Keep uploads to 32 MB or smaller."
+    case .imageDimensionsTooLarge:
+      "This image is too wide or tall. Keep the longest edge to 8,192 px or fewer."
+    case .imagePixelCountTooLarge:
+      "This image has too many pixels. Keep the total size to 50 megapixels or fewer."
+    case .encodedImageTooLarge(let limitBytes):
+      "This image couldn’t fit within the \(Self.formattedByteLimit(limitBytes)) PNG output limit. Choose a simpler image."
     case .uploadFailed:
       "Couldn’t create this Bluemoji. Check your account permissions and try an unused name."
     case .accountChanged: "Your active account has changed. Try again."
@@ -38,6 +52,13 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
         "Couldn’t create this Bluemoji (HTTP \(statusCode))."
       }
     }
+  }
+
+  private static func formattedByteLimit(_ bytes: Int) -> String {
+    if bytes >= 1_000 && bytes.isMultiple(of: 1_000) {
+      return "\(bytes / 1_000) KB"
+    }
+    return "\(bytes) bytes"
   }
 
   static func isPermanentReadFailure(_ error: Error) -> Bool {
@@ -331,8 +352,17 @@ public struct BluemojiCatalog: Sendable {
     return item
   }
 
-  /// Make the just-published pixels usable while the AppView indexes the record.
+  /// Make the just-published record and pixels usable while the AppView indexes the record.
   func seedUpload(_ item: BluemojiItem, inline: Data, sticker: Data?) async {
+    let resolved = ResolvedRecord(item: item, hasConcreteDID: true)
+    let nameLookup = Lookup(
+      host: configuration.host, did: item.did, name: item.name, key: item.name)
+    await caches.records.insert(resolved, for: nameLookup)
+    if let recordKey = item.reference.uri.recordKey, recordKey != item.name {
+      let recordLookup = Lookup(
+        host: configuration.host, did: item.did, name: item.name, key: recordKey)
+      await caches.records.insert(resolved, for: recordLookup)
+    }
     await caches.assets.insert(inline, for: item.imageURL)
     if let sticker, let url = item.stickerURL {
       await caches.assets.insert(sticker, for: url)
