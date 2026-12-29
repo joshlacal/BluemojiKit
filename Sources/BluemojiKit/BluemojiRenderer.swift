@@ -2,7 +2,6 @@ import AdaptiveGlyphKit
 import CryptoKit
 import Foundation
 import Petrel
-import PetrelBluemoji
 
 #if canImport(UIKit)
   import UIKit
@@ -42,7 +41,6 @@ public actor BluemojiRenderer {
     let run: AttributedString
   }
 
-  static let maximumVerificationBytes = BluemojiCatalog.maximumVerificationBytes
   static let maximumClaimsPerPost = 32
   static let enrichBatchSize = 4
 
@@ -335,26 +333,6 @@ public actor BluemojiRenderer {
     await catalog.verify(did: key.did, name: key.name, record: key.record)
   }
 
-  /// Decode a `getItem` response body into a ``VerifiedItem``. Returns `nil` if the
-  /// body is unusable or the record lacks a concrete `did` (unverifiable).
-  static func decodeItem(_ data: Data, record: ComAtprotoRepoStrongRef? = nil) -> VerifiedItem? {
-    guard let output = try? JSONDecoder().decode(BlueMojiCollectionGetItem.Output.self, from: data)
-    else { return nil }
-    let view = output.item
-    guard view.allowsDisplay, let did = view.did?.didString(), output.uri.authority == did,
-      output.uri.collection == BlueMojiCollectionItem.typeIdentifier,
-      view.uri == nil || output.uri == view.uri,
-      record == nil || (output.uri == record?.uri && view.cid == record?.cid)
-    else { return nil }
-    let parsed = view.inlineFormats
-    return VerifiedItem(
-      did: did, name: view.name, alt: view.alt,
-      adultOnly: view.adultOnly ?? false,
-      png128CID: parsed?.png128?.string,
-      webp128CID: parsed?.webp128?.string,
-      animated128CID: parsed?.animated128?.string)
-  }
-
   // MARK: Glyph
 
   nonisolated func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
@@ -426,11 +404,7 @@ public actor BluemojiRenderer {
   /// Accepts exact canonical alias matches and single colon-delimited disambiguated
   /// tokens that preserve the canonical stem with a separator-delimited prefix or suffix.
   static func matchesAliasSpan(_ span: Substring, claimName: String) -> Bool {
-    guard claimName.hasPrefix(":"), claimName.hasSuffix(":"),
-      claimName.count > 2, claimName.utf8.count <= 258,
-      !claimName.dropFirst().dropLast().contains(":"),
-      !claimName.contains(where: { $0.isWhitespace || $0.isNewline })
-    else { return false }
+    guard BluemojiItem.isValidCanonicalAlias(claimName) else { return false }
 
     if span.utf8.elementsEqual(claimName.utf8) { return true }
 

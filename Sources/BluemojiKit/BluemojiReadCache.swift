@@ -40,11 +40,6 @@ actor BluemojiReadCache<Key: Hashable & Sendable, Value: Sendable> {
     }
   }
 
-  nonisolated func cachedValue(for key: Key) -> Value? {
-    guard case .success(let value) = cachedResult(for: key) else { return nil }
-    return value
-  }
-
   func insert(_ value: Value, for key: Key) {
     let expires = lifetime.map { ContinuousClock.Instant.now + $0 }
     storage.withLock { $0.set((expires, .success(value)), forKey: key) }

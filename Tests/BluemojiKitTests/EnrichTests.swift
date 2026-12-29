@@ -717,11 +717,11 @@ struct EnrichTests {
 
   @Test("oversized verify response fails gracefully and keeps the alias text")
   func oversizedVerifyResponse() async {
-    #expect(BluemojiRenderer.maximumVerificationBytes == 65_536)
+    #expect(BluemojiCatalog.maximumVerificationBytes == 65_536)
     let validJSON = Self.getItemJSON(adult: false)
     let padding = Data(
       repeating: UInt8(ascii: " "),
-      count: BluemojiRenderer.maximumVerificationBytes - validJSON.count + 1)
+      count: BluemojiCatalog.maximumVerificationBytes - validJSON.count + 1)
     let oversized = validJSON + padding
     #expect(oversized.count == 65_537)
     StubURLProtocol.handler = { url in
@@ -768,7 +768,11 @@ struct EnrichTests {
     let catalog = BluemojiCatalog(session: Self.session())
     let item = try await catalog.item(did: Self.did, name: ":test1:")
     #expect(item.did == Self.did)
-    #expect(catalog.cachedVerifiedItem(did: Self.did, name: ":test1:") == nil)
+    if case .failure(let error) = catalog.cachedVerifiedItemResult(did: Self.did, name: ":test1:") {
+      #expect(error as? BluemojiError == .unavailable)
+    } else {
+      Issue.record("Expected cached failure for omitted item-view DID")
+    }
     #expect(await catalog.verify(did: Self.did, name: ":test1:") == nil)
   }
 

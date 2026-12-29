@@ -243,14 +243,6 @@ public struct BluemojiCatalog: Sendable {
     return item.verifiedItem
   }
 
-  func cachedVerifiedItem(
-    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
-  ) -> VerifiedItem? {
-    guard case .success(let item) = cachedVerifiedItemResult(did: did, name: name, record: record)
-    else { return nil }
-    return item
-  }
-
   func cachedVerifiedItemResult(
     did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
   ) -> Result<VerifiedItem, Error>? {
