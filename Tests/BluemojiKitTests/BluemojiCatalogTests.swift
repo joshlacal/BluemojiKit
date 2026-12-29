@@ -904,28 +904,164 @@ struct BluemojiCatalogTests {
   }
 
   @Test func stickerUploadsRunConcurrently() async throws {
+    struct WaitTimeoutError: Error {}
+
     actor Rendezvous {
       private var arrived = 0
       private var inFlight = 0
       private var maxInFlight = 0
-      private var waiter: CheckedContinuation<Void, Never>?
+      private var rendezvousComplete = false
+      private var rendezvousTimedOut = false
+      private var rendezvousWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+      private var rendezvousTimeoutTask: Task<Void, Never>?
 
-      func arrive() async {
+      private var stickerCompleted = false
+      private var stickerWaitTimedOut = false
+      private var stickerWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+      private var stickerTimeoutTask: Task<Void, Never>?
+
+      private func suspendAtRendezvous(waiterID: UUID, timeout: Duration) async throws {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          if rendezvousComplete {
+            continuation.resume()
+          } else if rendezvousTimedOut {
+            continuation.resume(throwing: WaitTimeoutError())
+          } else if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+          } else {
+            rendezvousWaiters[waiterID] = continuation
+            if rendezvousTimeoutTask == nil {
+              rendezvousTimeoutTask = Task {
+                do {
+                  try await Task.sleep(for: timeout)
+                } catch {
+                  return
+                }
+                self.expireRendezvous()
+              }
+            }
+          }
+        }
+      }
+
+      func arrive(timeout: Duration) async throws {
         arrived += 1
         inFlight += 1
         maxInFlight = max(maxInFlight, inFlight)
-        if arrived == 1 {
-          await withCheckedContinuation { continuation in
-            waiter = continuation
-          }
-        } else {
-          waiter?.resume()
-          waiter = nil
+        if arrived >= 2 {
+          rendezvousComplete = true
+          rendezvousTimeoutTask?.cancel()
+          rendezvousTimeoutTask = nil
+          resumeRendezvousWaiters(with: .success(()))
+          return
+        }
+        if rendezvousTimedOut {
+          throw WaitTimeoutError()
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+          try await self.suspendAtRendezvous(waiterID: waiterID, timeout: timeout)
+        } onCancel: {
+          Task { await self.cancelRendezvousWaiter(waiterID) }
+        }
+      }
+
+      private func expireRendezvous() {
+        guard !rendezvousComplete else { return }
+        rendezvousTimedOut = true
+        rendezvousTimeoutTask = nil
+        resumeRendezvousWaiters(with: .failure(WaitTimeoutError()))
+      }
+
+      private func cancelRendezvousWaiter(_ id: UUID) {
+        if let waiter = rendezvousWaiters.removeValue(forKey: id) {
+          waiter.resume(throwing: CancellationError())
+        }
+        if rendezvousWaiters.isEmpty {
+          rendezvousTimeoutTask?.cancel()
+          rendezvousTimeoutTask = nil
+        }
+      }
+
+      private func resumeRendezvousWaiters(with result: Result<Void, Error>) {
+        let pending = Array(rendezvousWaiters.values)
+        rendezvousWaiters.removeAll()
+        for waiter in pending {
+          waiter.resume(with: result)
         }
       }
 
       func leave() {
         inFlight -= 1
+      }
+
+      private func suspendForStickerCompletion(waiterID: UUID, timeout: Duration) async throws {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          if stickerCompleted {
+            continuation.resume()
+          } else if stickerWaitTimedOut {
+            continuation.resume(throwing: WaitTimeoutError())
+          } else if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+          } else {
+            stickerWaiters[waiterID] = continuation
+            if stickerTimeoutTask == nil {
+              stickerTimeoutTask = Task {
+                do {
+                  try await Task.sleep(for: timeout)
+                } catch {
+                  return
+                }
+                self.expireStickerWait()
+              }
+            }
+          }
+        }
+      }
+
+      func waitForStickerCompletion(timeout: Duration) async throws {
+        if stickerCompleted { return }
+        if stickerWaitTimedOut { throw WaitTimeoutError() }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+          try await self.suspendForStickerCompletion(waiterID: waiterID, timeout: timeout)
+        } onCancel: {
+          Task { await self.cancelStickerWaiter(waiterID) }
+        }
+      }
+
+      func markStickerCompleted() {
+        stickerCompleted = true
+        stickerTimeoutTask?.cancel()
+        stickerTimeoutTask = nil
+        resumeStickerWaiters(with: .success(()))
+      }
+
+      private func expireStickerWait() {
+        guard !stickerCompleted else { return }
+        stickerWaitTimedOut = true
+        stickerTimeoutTask = nil
+        resumeStickerWaiters(with: .failure(WaitTimeoutError()))
+      }
+
+      private func cancelStickerWaiter(_ id: UUID) {
+        if let waiter = stickerWaiters.removeValue(forKey: id) {
+          waiter.resume(throwing: CancellationError())
+        }
+        if stickerWaiters.isEmpty {
+          stickerTimeoutTask?.cancel()
+          stickerTimeoutTask = nil
+        }
+      }
+
+      private func resumeStickerWaiters(with result: Result<Void, Error>) {
+        let pending = Array(stickerWaiters.values)
+        stickerWaiters.removeAll()
+        for waiter in pending {
+          waiter.resume(with: result)
+        }
       }
 
       func peakInFlight() -> Int {
@@ -936,36 +1072,56 @@ struct BluemojiCatalogTests {
     let largeSource = try Self.makePNG(
       width: 640, height: 640, colorSpace: try #require(CGColorSpace(name: CGColorSpace.sRGB)),
       opaque: false)
+    let inlineCID = Self.asset
+    let stickerCID = "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+    try #require(inlineCID != stickerCID)
     let rendezvous = Rendezvous()
     let client = catalog(host: "concurrent.test")
     let item = try await client.publish(
       did: Self.did, name: "test1", alt: "Concurrent sticker", imageData: largeSource,
       sticker: true,
       uploadBlob: { data in
-        await rendezvous.arrive()
+        try await rendezvous.arrive(timeout: .seconds(5))
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
         await rendezvous.leave()
-        let cid =
-          image.width == 128
-          ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
-        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+        if image.width == 128 {
+          try await rendezvous.waitForStickerCompletion(timeout: .seconds(5))
+          return Blob(
+            ref: try ATProtoLink(cidString: inlineCID), mimeType: "image/png", size: data.count)
+        }
+        let blob = Blob(
+          ref: try ATProtoLink(cidString: stickerCID), mimeType: "image/png", size: data.count)
+        defer {
+          Task { await rendezvous.markStickerCompleted() }
+        }
+        return blob
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
     #expect(await rendezvous.peakInFlight() == 2)
+    #expect(item.inlineCID == inlineCID)
+    #expect(item.stickerCID == stickerCID)
     #expect(item.stickerEmbed != nil)
     #expect(item.uri == Self.uri)
   }
 
   @Test func stickerUploadFailureCancelsSiblingAndSkipsCreateRecord() async throws {
+    struct WaitTimeoutError: Error {}
+
     actor FailureGate {
       private var arrived = 0
       private var firstWaiting = false
-      private var firstWaitingWaiters: [CheckedContinuation<Void, Never>] = []
+      private var firstWaitingTimedOut = false
+      private var firstWaitingWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+      private var firstWaitingTimeoutTask: Task<Void, Never>?
+
       private var siblingCancelled = false
-      private var cancelWaiter: CheckedContinuation<Void, Error>?
+      private var cancelTimedOut = false
+      private var cancelWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+      private var cancelTimeoutTask: Task<Void, Never>?
+
       private var createRecordCalled = false
 
       func nextRole() -> Int {
@@ -973,42 +1129,126 @@ struct BluemojiCatalogTests {
         return arrived
       }
 
-      private func suspendUntilCancelled() async throws {
+      private func suspendUntilCancelled(waiterID: UUID, timeout: Duration) async throws {
         try await withCheckedThrowingContinuation {
           (continuation: CheckedContinuation<Void, Error>) in
           firstWaiting = true
-          let waiters = firstWaitingWaiters
-          firstWaitingWaiters.removeAll()
-          for waiter in waiters {
-            waiter.resume()
-          }
-          if Task.isCancelled || siblingCancelled {
+          firstWaitingTimeoutTask?.cancel()
+          firstWaitingTimeoutTask = nil
+          resumeFirstWaitingWaiters(with: .success(()))
+
+          if cancelTimedOut {
+            continuation.resume(throwing: WaitTimeoutError())
+          } else if Task.isCancelled || siblingCancelled {
             siblingCancelled = true
             continuation.resume(throwing: CancellationError())
           } else {
-            cancelWaiter = continuation
+            cancelWaiters[waiterID] = continuation
+            if cancelTimeoutTask == nil {
+              cancelTimeoutTask = Task {
+                do {
+                  try await Task.sleep(for: timeout)
+                } catch {
+                  return
+                }
+                self.expireCancelWait()
+              }
+            }
           }
         }
       }
 
-      func waitUntilCancelled() async throws {
+      func waitUntilCancelled(timeout: Duration) async throws {
+        let waiterID = UUID()
         try await withTaskCancellationHandler {
-          try await self.suspendUntilCancelled()
+          try await self.suspendUntilCancelled(waiterID: waiterID, timeout: timeout)
         } onCancel: {
           Task { await self.markCancelled() }
         }
       }
 
-      func waitForFirstToBlock() async {
+      private func suspendForFirstToBlock(waiterID: UUID, timeout: Duration) async throws {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          if firstWaiting {
+            continuation.resume()
+          } else if firstWaitingTimedOut {
+            continuation.resume(throwing: WaitTimeoutError())
+          } else if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+          } else {
+            firstWaitingWaiters[waiterID] = continuation
+            if firstWaitingTimeoutTask == nil {
+              firstWaitingTimeoutTask = Task {
+                do {
+                  try await Task.sleep(for: timeout)
+                } catch {
+                  return
+                }
+                self.expireFirstWaiting()
+              }
+            }
+          }
+        }
+      }
+
+      func waitForFirstToBlock(timeout: Duration) async throws {
         if firstWaiting { return }
-        await withCheckedContinuation { firstWaitingWaiters.append($0) }
+        if firstWaitingTimedOut { throw WaitTimeoutError() }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+          try await self.suspendForFirstToBlock(waiterID: waiterID, timeout: timeout)
+        } onCancel: {
+          Task { await self.cancelFirstWaitingWaiter(waiterID) }
+        }
       }
 
       private func markCancelled() {
+        guard !cancelTimedOut else { return }
         siblingCancelled = true
-        let pending = cancelWaiter
-        cancelWaiter = nil
-        pending?.resume(throwing: CancellationError())
+        cancelTimeoutTask?.cancel()
+        cancelTimeoutTask = nil
+        resumeCancelWaiters(with: .failure(CancellationError()))
+      }
+
+      private func expireCancelWait() {
+        guard !siblingCancelled else { return }
+        cancelTimedOut = true
+        cancelTimeoutTask = nil
+        resumeCancelWaiters(with: .failure(WaitTimeoutError()))
+      }
+
+      private func expireFirstWaiting() {
+        guard !firstWaiting else { return }
+        firstWaitingTimedOut = true
+        firstWaitingTimeoutTask = nil
+        resumeFirstWaitingWaiters(with: .failure(WaitTimeoutError()))
+      }
+
+      private func cancelFirstWaitingWaiter(_ id: UUID) {
+        if let waiter = firstWaitingWaiters.removeValue(forKey: id) {
+          waiter.resume(throwing: CancellationError())
+        }
+        if firstWaitingWaiters.isEmpty {
+          firstWaitingTimeoutTask?.cancel()
+          firstWaitingTimeoutTask = nil
+        }
+      }
+
+      private func resumeFirstWaitingWaiters(with result: Result<Void, Error>) {
+        let pending = Array(firstWaitingWaiters.values)
+        firstWaitingWaiters.removeAll()
+        for waiter in pending {
+          waiter.resume(with: result)
+        }
+      }
+
+      private func resumeCancelWaiters(with result: Result<Void, Error>) {
+        let pending = Array(cancelWaiters.values)
+        cancelWaiters.removeAll()
+        for waiter in pending {
+          waiter.resume(with: result)
+        }
       }
 
       func recordCreateRecordCall() {
@@ -1035,11 +1275,11 @@ struct BluemojiCatalogTests {
         sticker: true,
         uploadBlob: { data in
           if await gate.nextRole() == 1 {
-            try await gate.waitUntilCancelled()
+            try await gate.waitUntilCancelled(timeout: .seconds(5))
             return Blob(
               ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
           }
-          await gate.waitForFirstToBlock()
+          try await gate.waitForFirstToBlock(timeout: .seconds(5))
           throw BluemojiError.rateLimited
         },
         createRecord: { _ in
