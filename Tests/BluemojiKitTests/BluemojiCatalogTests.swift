@@ -48,6 +48,109 @@ private final class RedirectProtocol: URLProtocol {
   override func stopLoading() {}
 }
 
+private final class CustomSessionRedirectProtocol: URLProtocol {
+  static let followedRedirect = Mutex(false)
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    if url.host == "evil.test" {
+      Self.followedRedirect.withLock { $0 = true }
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: Data())
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    let target = URL(string: "https://evil.test/leaked")!
+    let redirect = HTTPURLResponse(
+      url: url, statusCode: 302, httpVersion: nil,
+      headerFields: ["Location": target.absoluteString])!
+    client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: redirect)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
+}
+
+private final class CacheableResponseProtocol: URLProtocol {
+  struct ObservedRequest: Sendable {
+    let url: URL
+    let ignoresLocalCache: Bool
+  }
+
+  static let observedRequests = Mutex<[ObservedRequest]>([])
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    Self.observedRequests.withLock {
+      $0.append(
+        ObservedRequest(
+          url: url,
+          ignoresLocalCache: request.cachePolicy == .reloadIgnoringLocalCacheData))
+    }
+    let (status, data, baseHeaders) = BluemojiCatalogTests.response(url)
+    var headers = baseHeaders ?? [:]
+    headers["Cache-Control"] = "public, max-age=3600"
+    let response = HTTPURLResponse(
+      url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .allowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
+}
+
+private final class CookieGuardProtocol: URLProtocol {
+  struct ObservedRequest: Sendable {
+    let url: URL
+    let httpShouldHandleCookies: Bool
+    let cookieHeader: String?
+  }
+
+  static let observedRequests = Mutex<[ObservedRequest]>([])
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    Self.observedRequests.withLock {
+      $0.append(
+        ObservedRequest(
+          url: url,
+          httpShouldHandleCookies: request.httpShouldHandleCookies,
+          cookieHeader: request.value(forHTTPHeaderField: "Cookie")))
+    }
+    let (status, data, baseHeaders) = BluemojiCatalogTests.response(url)
+    var headers = baseHeaders ?? [:]
+    headers["Set-Cookie"] = "tracking=leaked; Path=/; Secure"
+    let response = HTTPURLResponse(
+      url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
+}
+
 private final class SuspendedAssetProtocol: URLProtocol {
   private struct Box: @unchecked Sendable {
     let proto: SuspendedAssetProtocol
@@ -1144,6 +1247,90 @@ struct BluemojiCatalogTests {
     let verified = await renderer.verify(did: Self.did, name: ":test1:")
     #expect(verified == nil)
     #expect(RedirectProtocol.followedRedirect.withLock { $0 } == false)
+  }
+
+  @Test func customSessionRefusesRedirects() async {
+    CustomSessionRedirectProtocol.followedRedirect.withLock { $0 = false }
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [CustomSessionRedirectProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    #expect(session.delegate == nil)
+
+    let host = URL(string: "https://custom-redirect.test")!
+    let client = BluemojiCatalog(configuration: .init(host: host), session: session)
+    await #expect {
+      _ = try await client.item(did: Self.did, name: ":test1:")
+    } throws: { error in
+      (error as? URLError)?.code == .badServerResponse
+    }
+
+    let renderer = BluemojiRenderer(configuration: .init(host: host), session: session)
+    let verified = await renderer.verify(did: Self.did, name: ":test1:")
+    #expect(verified == nil)
+    #expect(CustomSessionRedirectProtocol.followedRedirect.withLock { $0 } == false)
+  }
+
+  @Test func customSessionSuppressesURLCache() async throws {
+    CacheableResponseProtocol.observedRequests.withLock { $0.removeAll() }
+    let cache = URLCache(memoryCapacity: 4 * 1024 * 1024, diskCapacity: 0, directory: nil)
+    let config = URLSessionConfiguration.ephemeral
+    config.urlCache = cache
+    config.requestCachePolicy = .useProtocolCachePolicy
+    config.protocolClasses = [CacheableResponseProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+
+    let host = URL(string: "https://cacheable.test")!
+    let client = BluemojiCatalog(configuration: .init(host: host), session: session)
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let assetData = try await client.imageData(for: item)
+    #expect(assetData == EnrichTests.samplePNG())
+
+    let observed = CacheableResponseProtocol.observedRequests.withLock { $0 }
+    #expect(observed.count == 2)
+    for entry in observed {
+      #expect(entry.ignoresLocalCache)
+      #expect(cache.cachedResponse(for: URLRequest(url: entry.url)) == nil)
+    }
+    #expect(cache.currentMemoryUsage == 0)
+  }
+
+  @Test func customSessionBlocksCookies() async throws {
+    CookieGuardProtocol.observedRequests.withLock { $0.removeAll() }
+    let config = URLSessionConfiguration.ephemeral
+    config.httpShouldSetCookies = true
+    config.httpCookieAcceptPolicy = .always
+    config.protocolClasses = [CookieGuardProtocol.self]
+    let cookieStorage = try #require(config.httpCookieStorage)
+
+    let host = URL(string: "https://cookies.test")!
+    let seedCookie = try #require(
+      HTTPCookie(properties: [
+        .domain: "cookies.test",
+        .path: "/",
+        .name: "session",
+        .value: "secret",
+        .secure: "TRUE",
+      ]))
+    cookieStorage.setCookie(seedCookie)
+    #expect(cookieStorage.cookies(for: host)?.map(\.name) == ["session"])
+
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+
+    let client = BluemojiCatalog(configuration: .init(host: host), session: session)
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let assetData = try await client.imageData(for: item)
+    #expect(assetData == EnrichTests.samplePNG())
+
+    let observed = CookieGuardProtocol.observedRequests.withLock { $0 }
+    #expect(observed.count == 2)
+    for entry in observed {
+      #expect(entry.httpShouldHandleCookies == false)
+      #expect(entry.cookieHeader == nil)
+    }
+    #expect(cookieStorage.cookies(for: host)?.map(\.name) == ["session"])
   }
 
   @Test func rejectsNonHTTPSAndHostlessHosts() async throws {
