@@ -1,8 +1,10 @@
 import CoreGraphics
+import Dispatch
 import Foundation
 import ImageIO
 import Petrel
 import PetrelBluemoji
+import Synchronization
 import UniformTypeIdentifiers
 
 extension BluemojiCatalog {
@@ -138,21 +140,9 @@ extension BluemojiCatalog {
     let key = try RecordKey(keyString: alias)
     let collection = try NSID(nsidString: BlueMojiCollectionItem.typeIdentifier)
     guard imageData.count <= Self.maxUploadBytes else { throw BluemojiError.tooLarge }
-    let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-    guard
-      let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions as CFDictionary)
-    else {
-      throw BluemojiError.invalidImage
-    }
-    try Self.validateImageSource(source, data: imageData)
 
-    // Decode once and check both renditions before any network calls.
-    let decoded = try Self.thumbnail(source, edge: sticker ? 512 : 128)
-    let small = try Self.png(from: decoded, edge: 128, minimumEdge: 32, limit: 128_000)
-    let large =
-      sticker
-      ? try Self.png(from: decoded, edge: 512, minimumEdge: 64, limit: 512_000)
-      : nil
+    // Validate, decode once, and encode renditions off the cooperative pool before any network calls.
+    let (small, large) = try await Self.prepareRenditions(imageData: imageData, sticker: sticker)
     func send(_ data: Data) async throws -> Blob {
       try Task.checkCancellation()
       let blob = try await uploadBlob(data)
@@ -256,9 +246,189 @@ extension BluemojiCatalog {
     return (Int(width), Int(height))
   }
 
-  /// Downsample first with caching disabled to bound working memory.
-  private static func thumbnail(_ source: CGImageSource, edge: Int) throws -> CGImage {
+  private static let encodingQueue = DispatchQueue(
+    label: "blue.moji.bluemojikit.upload-encoding",
+    qos: .userInitiated,
+    attributes: .concurrent)
+
+  private struct SendableImage: @unchecked Sendable {
+    let value: CGImage
+  }
+
+  private final class CancellationFlag: Sendable {
+    private let state = Mutex<(taskCancelled: Bool, aborted: Bool)>((false, false))
+
+    var isTaskCancelled: Bool {
+      state.withLock { $0.taskCancelled }
+    }
+
+    var isCancelled: Bool {
+      state.withLock { $0.taskCancelled || $0.aborted }
+    }
+
+    func cancel() {
+      state.withLock { $0.taskCancelled = true }
+    }
+
+    func abort() {
+      state.withLock { $0.aborted = true }
+    }
+
+    func checkCancellation() throws {
+      if isCancelled {
+        throw CancellationError()
+      }
+    }
+  }
+
+  private final class ConcurrentResults: Sendable {
+    private let state = Mutex<(small: Result<Data, Error>?, large: Result<Data, Error>?)>(
+      (nil, nil))
+
+    func setSmall(_ result: Result<Data, Error>) {
+      state.withLock { $0.small = result }
+    }
+
+    func setLarge(_ result: Result<Data, Error>) {
+      state.withLock { $0.large = result }
+    }
+
+    func snapshot() -> (small: Result<Data, Error>?, large: Result<Data, Error>?) {
+      state.withLock { ($0.small, $0.large) }
+    }
+  }
+
+  private static func checkCancellation(_ flag: CancellationFlag?) throws {
+    if let flag {
+      try flag.checkCancellation()
+    } else {
+      try Task.checkCancellation()
+    }
+  }
+
+  private static func unwrapConcurrentResult(
+    primary: Result<Data, Error>?, secondary: Result<Data, Error>?
+  ) throws -> Data {
+    switch primary {
+    case .success(let data):
+      return data
+    case .failure(let error):
+      if error is CancellationError, case .failure(let otherError) = secondary,
+        !(otherError is CancellationError)
+      {
+        throw otherError
+      }
+      throw error
+    case nil:
+      throw BluemojiError.invalidImage
+    }
+  }
+
+  /// Validate, decode, inspect opacity once, and encode upload renditions off
+  /// the cooperative thread pool. When `sticker` is true, encodes both 128px
+  /// and 512px renditions concurrently from the shared decoded `CGImage`.
+  static func prepareRenditions(
+    imageData: Data,
+    sticker: Bool,
+    onBeforePass: (@Sendable () -> Void)? = nil
+  ) async throws -> (small: Data, large: Data?) {
     try Task.checkCancellation()
+    let flag = CancellationFlag()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        if flag.isCancelled {
+          continuation.resume(throwing: CancellationError())
+          return
+        }
+        Self.encodingQueue.async {
+          do {
+            try flag.checkCancellation()
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard
+              let source = CGImageSourceCreateWithData(
+                imageData as CFData, sourceOptions as CFDictionary)
+            else {
+              throw BluemojiError.invalidImage
+            }
+            try Self.validateImageSource(source, data: imageData)
+            let decoded = try Self.thumbnail(
+              source, edge: sticker ? 512 : 128, cancellation: flag)
+            try flag.checkCancellation()
+            let isOpaque = Self.isOpaqueImage(decoded)
+            try flag.checkCancellation()
+
+            if !sticker {
+              let small = try Self.png(
+                from: decoded, edge: 128, minimumEdge: 32, limit: 128_000,
+                isOpaque: isOpaque, cancellation: flag, onBeforePass: onBeforePass)
+              try flag.checkCancellation()
+              continuation.resume(returning: (small, nil))
+              return
+            }
+
+            let sharedImage = SendableImage(value: decoded)
+            let group = DispatchGroup()
+            let results = ConcurrentResults()
+
+            group.enter()
+            Self.encodingQueue.async {
+              defer { group.leave() }
+              let result = Result<Data, Error> {
+                try Self.png(
+                  from: sharedImage.value, edge: 128, minimumEdge: 32, limit: 128_000,
+                  isOpaque: isOpaque, cancellation: flag, onBeforePass: onBeforePass)
+              }
+              if case .failure = result {
+                flag.abort()
+              }
+              results.setSmall(result)
+            }
+
+            group.enter()
+            Self.encodingQueue.async {
+              defer { group.leave() }
+              let result = Result<Data, Error> {
+                try Self.png(
+                  from: sharedImage.value, edge: 512, minimumEdge: 64, limit: 512_000,
+                  isOpaque: isOpaque, cancellation: flag, onBeforePass: onBeforePass)
+              }
+              if case .failure = result {
+                flag.abort()
+              }
+              results.setLarge(result)
+            }
+
+            group.notify(queue: Self.encodingQueue) {
+              if flag.isTaskCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+              }
+              let (smallResult, largeResult) = results.snapshot()
+              do {
+                let small = try Self.unwrapConcurrentResult(
+                  primary: smallResult, secondary: largeResult)
+                let large = try Self.unwrapConcurrentResult(
+                  primary: largeResult, secondary: smallResult)
+                continuation.resume(returning: (small, large))
+              } catch {
+                continuation.resume(throwing: error)
+              }
+            }
+          } catch {
+            continuation.resume(throwing: error)
+          }
+        }
+      }
+    } onCancel: {
+      flag.cancel()
+    }
+  }
+
+  /// Downsample first with caching disabled to bound working memory.
+  private static func thumbnail(
+    _ source: CGImageSource, edge: Int, cancellation: CancellationFlag? = nil
+  ) throws -> CGImage {
+    try checkCancellation(cancellation)
     let options: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
       kCGImageSourceCreateThumbnailWithTransform: true,
@@ -272,6 +442,39 @@ extension BluemojiCatalog {
     return image
   }
 
+  /// Compute source opacity once on the decoded image before any downsampling
+  /// or step-down passes.
+  private static func isOpaqueImage(_ image: CGImage) -> Bool {
+    switch image.alphaInfo {
+    case .none, .noneSkipFirst, .noneSkipLast:
+      return true
+    default:
+      break
+    }
+    guard image.width > 0, image.height > 0,
+      let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+      let context = makeContext(
+        width: image.width, height: image.height, colorSpace: colorSpace,
+        alphaInfo: .premultipliedLast)
+    else { return false }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    return isOpaqueBuffer(context)
+  }
+
+  /// Build the descending 0.85x rounded-to-8 candidate edge progression below
+  /// `target` down to `floor`.
+  static func candidateEdges(from target: Int, floor: Int) -> [Int] {
+    var edges = [Int]()
+    var current = target
+    while current > floor {
+      let stepped = Int((Double(current) * 0.85 / 8.0).rounded()) * 8
+      let next = max(floor, min(current - 1, stepped))
+      edges.append(next)
+      current = next
+    }
+    return edges
+  }
+
   /// Downsample first to bound working memory. Redrawing onto a fresh canvas
   /// respects orientation, transparency, and wide-gamut Display P3 color while
   /// dropping all source metadata and avoiding upscaling smaller artwork.
@@ -279,32 +482,70 @@ extension BluemojiCatalog {
     _ source: CGImageSource, edge: Int, minimumEdge: Int, limit: Int
   ) throws -> Data {
     let image = try thumbnail(source, edge: edge)
-    return try png(from: image, edge: edge, minimumEdge: minimumEdge, limit: limit)
+    let isOpaque = isOpaqueImage(image)
+    return try png(
+      from: image, edge: edge, minimumEdge: minimumEdge, limit: limit, isOpaque: isOpaque)
+  }
+
+  static func png(
+    from image: CGImage, edge: Int, minimumEdge: Int, limit: Int, isOpaque: Bool
+  ) throws -> Data {
+    try png(
+      from: image, edge: edge, minimumEdge: minimumEdge, limit: limit, isOpaque: isOpaque,
+      cancellation: nil, onBeforePass: nil)
   }
 
   /// Redraw onto a fresh canvas to respect orientation, transparency, and
   /// wide-gamut Display P3 color while dropping source metadata and fitting
   /// the size budget without upscaling smaller artwork.
   private static func png(
-    from image: CGImage, edge: Int, minimumEdge: Int, limit: Int
+    from image: CGImage,
+    edge: Int,
+    minimumEdge: Int,
+    limit: Int,
+    isOpaque: Bool,
+    cancellation: CancellationFlag?,
+    onBeforePass: (@Sendable () -> Void)?
   ) throws -> Data {
     let longestEdge = max(image.width, image.height)
     guard longestEdge > 0 else { throw BluemojiError.invalidImage }
     // Always redraw from this upright thumbnail, never from an earlier
     // reduction. Never upscale artwork smaller than edge or minimumEdge.
-    var target = min(edge, longestEdge)
+    let target = min(edge, longestEdge)
     let floor = min(target, minimumEdge)
-    while true {
-      try Task.checkCancellation()
-      let data = try renderPNG(image, edge: target)
-      if data.count <= limit { return data }
-      if target <= floor { throw BluemojiError.tooLarge }
-      let stepped = Int((Double(target) * 0.85 / 8.0).rounded()) * 8
-      target = max(floor, min(target - 1, stepped))
+
+    // Fast path: try the full target edge first so images within budget finish in one pass.
+    onBeforePass?()
+    try checkCancellation(cancellation)
+    let initial = try renderPNG(image, edge: target, isOpaque: isOpaque)
+    if initial.count <= limit { return initial }
+    if target <= floor { throw BluemojiError.tooLarge }
+
+    // Binary search the descending candidate edge progression for the largest
+    // edge whose encoded size fits the byte budget.
+    let candidates = candidateEdges(from: target, floor: floor)
+    var low = 0
+    var high = candidates.count - 1
+    var best: Data?
+    while low <= high {
+      onBeforePass?()
+      try checkCancellation(cancellation)
+      let mid = low + (high - low) / 2
+      let data = try renderPNG(image, edge: candidates[mid], isOpaque: isOpaque)
+      if data.count <= limit {
+        best = data
+        high = mid - 1
+      } else {
+        low = mid + 1
+      }
     }
+    if let best {
+      return best
+    }
+    throw BluemojiError.tooLarge
   }
 
-  private static func renderPNG(_ image: CGImage, edge: Int) throws -> Data {
+  private static func renderPNG(_ image: CGImage, edge: Int, isOpaque: Bool) throws -> Data {
     let scale = min(1.0, Double(edge) / Double(max(image.width, image.height)))
     let width = max(1, Int((Double(image.width) * scale).rounded()))
     let height = max(1, Int((Double(image.height) * scale).rounded()))
@@ -315,39 +556,13 @@ extension BluemojiCatalog {
     guard let color = CGColorSpace(name: colorSpaceName) ?? CGColorSpace(name: CGColorSpace.sRGB)
     else { throw BluemojiError.invalidImage }
 
-    let sourceIsOpaque: Bool =
-      switch image.alphaInfo {
-      case .none, .noneSkipFirst, .noneSkipLast: true
-      default: false
-      }
-
-    let rendered: CGImage
-    if sourceIsOpaque {
-      guard
-        let context = makeContext(
-          width: width, height: height, colorSpace: color, alphaInfo: .noneSkipLast)
-      else { throw BluemojiError.invalidImage }
-      context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-      guard let output = context.makeImage() else { throw BluemojiError.invalidImage }
-      rendered = output
-    } else {
-      guard
-        let context = makeContext(
-          width: width, height: height, colorSpace: color, alphaInfo: .premultipliedLast)
-      else { throw BluemojiError.invalidImage }
-      context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-      guard let rgbaImage = context.makeImage() else { throw BluemojiError.invalidImage }
-      if isOpaqueBuffer(context),
-        let rgbContext = makeContext(
-          width: width, height: height, colorSpace: color, alphaInfo: .noneSkipLast)
-      {
-        rgbContext.draw(rgbaImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let rgbImage = rgbContext.makeImage() else { throw BluemojiError.invalidImage }
-        rendered = rgbImage
-      } else {
-        rendered = rgbaImage
-      }
-    }
+    let alphaInfo: CGImageAlphaInfo = isOpaque ? .noneSkipLast : .premultipliedLast
+    guard
+      let context = makeContext(
+        width: width, height: height, colorSpace: color, alphaInfo: alphaInfo)
+    else { throw BluemojiError.invalidImage }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    guard let rendered = context.makeImage() else { throw BluemojiError.invalidImage }
 
     let buffer = NSMutableData()
     guard
