@@ -130,4 +130,209 @@ extension EnrichTests {
     #expect(!timedOut.withLock { $0 })
     #expect(activeForges.withLock { $0 } == 2)
   }
+
+  @Test("concurrent enrich and prefetch cap in-flight glyph forges at configured worker width")
+  func concurrentEnrichAndPrefetchCapForgeWorkers() async throws {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let name = query.first(where: { $0.name == "name" })?.value ?? ":f1:"
+        let key = name.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+        return (200, Self.getItemJSON(name: name, recordKey: key, adult: false))
+      }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+
+    let activeForges = Mutex(0)
+    let maxActiveForges = Mutex(0)
+    let totalForges = Mutex(0)
+    let firstPairReached = DispatchSemaphore(value: 0)
+    let timedOut = Mutex(false)
+    defer {
+      firstPairReached.signal()
+      firstPairReached.signal()
+    }
+
+    let configuration = BluemojiConfiguration(
+      maximumConcurrentOperations: 4,
+      maximumConcurrentGlyphForges: 2)
+    let renderer = BluemojiRenderer(
+      configuration: configuration,
+      session: Self.session(),
+      verificationLifetime: .seconds(30),
+      makeGlyph: { data, id, description, maxDimension in
+        let current = activeForges.withLock { value -> Int in
+          value += 1
+          return value
+        }
+        maxActiveForges.withLock { $0 = max($0, current) }
+        let seen = totalForges.withLock { value -> Int in
+          value += 1
+          return value
+        }
+        if seen == 2 {
+          firstPairReached.signal()
+          firstPairReached.signal()
+        } else if seen == 1 {
+          if firstPairReached.wait(timeout: .now() + .seconds(5)) != .success {
+            timedOut.withLock { $0 = true }
+          }
+        } else {
+          Thread.sleep(forTimeInterval: 0.02)
+        }
+        defer { activeForges.withLock { $0 -= 1 } }
+        return BluemojiRenderer.defaultMakeGlyph(
+          imageData: data,
+          contentIdentifier: id,
+          accessibilityDescription: description,
+          maximumDimension: maxDimension)
+      })
+
+    let enrichNames = [":f1:", ":f2:", ":f3:"]
+    let prefetchNames = [":f4:", ":f5:", ":f6:"]
+
+    await withTaskGroup(of: Void.self) { group in
+      for name in enrichNames {
+        let text = "hi \(name)"
+        let facet = Self.facet(name: name, byteStart: 3, byteEnd: 3 + name.utf8.count)
+        group.addTask {
+          let result = await renderer.enrich(
+            AttributedString(text), text: text, facets: [facet], allowAdult: false)
+          #expect(String(result.characters) == "hi \u{FFFC}")
+        }
+      }
+      for name in prefetchNames {
+        let text = "hi \(name)"
+        let facet = Self.facet(name: name, byteStart: 3, byteEnd: 3 + name.utf8.count)
+        group.addTask {
+          await renderer.prefetch(text: text, facets: [facet], allowAdult: false)
+        }
+      }
+    }
+
+    for name in prefetchNames {
+      let text = "hi \(name)"
+      let facet = Self.facet(name: name, byteStart: 3, byteEnd: 3 + name.utf8.count)
+      let cached = renderer.enrichCached(
+        AttributedString(text), text: text, facets: [facet], allowAdult: false)
+      #expect(cached.isComplete)
+      #expect(String(cached.attributedString.characters) == "hi \u{FFFC}")
+    }
+
+    #expect(!timedOut.withLock { $0 })
+    #expect(totalForges.withLock { $0 } == 6)
+    #expect(maxActiveForges.withLock { $0 } == 2)
+  }
+
+  @Test("cooperative pool and warm cache reads stay responsive while all forge workers block")
+  func cooperativePoolAndWarmReadsResponsiveWhileForgeWorkersBlocked() async throws {
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let name = query.first(where: { $0.name == "name" })?.value ?? ":warm:"
+        let key = name.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+        return (200, Self.getItemJSON(name: name, recordKey: key, adult: false))
+      }
+      if url.path.contains("/img/") { return (200, Self.samplePNG()) }
+      return (404, Data())
+    }
+
+    let blockedForges = Mutex(0)
+    let maxActiveForges = Mutex(0)
+    let activeForges = Mutex(0)
+    let releaseForges = DispatchSemaphore(value: 0)
+    let forgeTimedOut = Mutex(false)
+    defer {
+      for _ in 0..<4 {
+        releaseForges.signal()
+      }
+    }
+
+    let configuration = BluemojiConfiguration(
+      maximumConcurrentOperations: 4,
+      maximumConcurrentGlyphForges: 2)
+    let renderer = BluemojiRenderer(
+      configuration: configuration,
+      session: Self.session(),
+      verificationLifetime: .seconds(30),
+      makeGlyph: { data, id, description, maxDimension in
+        let current = activeForges.withLock { value -> Int in
+          value += 1
+          return value
+        }
+        maxActiveForges.withLock { $0 = max($0, current) }
+        defer { activeForges.withLock { $0 -= 1 } }
+
+        if description.hasPrefix("block") {
+          blockedForges.withLock { $0 += 1 }
+          if releaseForges.wait(timeout: .now() + .seconds(5)) != .success {
+            forgeTimedOut.withLock { $0 = true }
+          }
+        }
+        return BluemojiRenderer.defaultMakeGlyph(
+          imageData: data,
+          contentIdentifier: id,
+          accessibilityDescription: description,
+          maximumDimension: maxDimension)
+      })
+
+    let warmText = "hi :warm:"
+    let warmFacet = Self.facet(name: ":warm:", byteStart: 3, byteEnd: 3 + ":warm:".utf8.count)
+    let warmed = await renderer.enrich(
+      AttributedString(warmText), text: warmText, facets: [warmFacet], allowAdult: false)
+    #expect(String(warmed.characters) == "hi \u{FFFC}")
+    let warmItem = try #require(await renderer.verify(did: Self.did, name: ":warm:"))
+
+    // Saturate all 2 forge workers and queue a 3rd uncached enrich behind them.
+    let blockedTasks = [":block1:", ":block2:", ":block3:"].map { name in
+      let text = "hi \(name)"
+      let facet = Self.facet(name: name, byteStart: 3, byteEnd: 3 + name.utf8.count)
+      return Task {
+        await renderer.enrich(
+          AttributedString(text), text: text, facets: [facet], allowAdult: false)
+      }
+    }
+
+    while blockedForges.withLock({ $0 }) < 2 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+
+    // Unrelated cooperative-pool tasks must execute promptly while all forge workers block.
+    let cooperativeSum = await withTaskGroup(of: Int.self) { group in
+      for value in 0..<16 {
+        group.addTask {
+          await Task.yield()
+          return value
+        }
+      }
+      var total = 0
+      for await value in group {
+        total += value
+      }
+      return total
+    }
+    #expect(cooperativeSum == 120)
+
+    // Warm cache reads must bypass both the limiter and the blocked forge queue.
+    let cachedSync = renderer.enrichCached(
+      AttributedString(warmText), text: warmText, facets: [warmFacet], allowAdult: false)
+    #expect(cachedSync.isComplete)
+    #expect(String(cachedSync.attributedString.characters) == "hi \u{FFFC}")
+    #expect(await renderer.verify(did: Self.did, name: ":warm:") == warmItem)
+    #expect(await renderer.glyph(for: warmItem) != nil)
+    let warmEnriched = await renderer.enrich(
+      AttributedString(warmText), text: warmText, facets: [warmFacet], allowAdult: false)
+    #expect(String(warmEnriched.characters) == "hi \u{FFFC}")
+
+    for _ in 0..<3 {
+      releaseForges.signal()
+    }
+    for task in blockedTasks {
+      let result = await task.value
+      #expect(String(result.characters) == "hi \u{FFFC}")
+    }
+    #expect(maxActiveForges.withLock { $0 } == 2)
+    #expect(!forgeTimedOut.withLock { $0 })
+  }
 }

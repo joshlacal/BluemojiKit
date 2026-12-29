@@ -307,4 +307,294 @@ struct ConcurrentEnrichTests {
     #expect(!requested.contains(":b5:"))
     #expect(!requested.contains(":b6:"))
   }
+
+  @Test("concurrent enrich and prefetch calls share the renderer operation concurrency cap")
+  func concurrentEnrichAndPrefetchShareOperationLimiterCap() async {
+    SharedLimiterURLProtocol.reset(holdPrefix: nil)
+    let config = URLSessionConfiguration.ephemeral
+    config.httpMaximumConnectionsPerHost = 12
+    config.protocolClasses = [SharedLimiterURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+      session.invalidateAndCancel()
+      SharedLimiterURLProtocol.reset(holdPrefix: nil)
+    }
+
+    let renderer = BluemojiRenderer(
+      configuration: BluemojiConfiguration(
+        maximumConcurrentOperations: 4,
+        maximumConcurrentGlyphForges: 2),
+      session: session)
+
+    let enrichPosts = [
+      [":s1:", ":s2:"],
+      [":s3:", ":s4:"],
+      [":s5:", ":s6:"],
+    ]
+    let prefetchPosts = [
+      [":s7:", ":s8:"],
+      [":s9:", ":s10:"],
+    ]
+
+    await withTaskGroup(of: Void.self) { group in
+      for names in enrichPosts {
+        let (text, facets) = Self.makePost(names: names)
+        group.addTask {
+          let output = await renderer.enrich(
+            AttributedString(text), text: text, facets: facets, allowAdult: false)
+          let expected = Array(repeating: "\u{FFFC}", count: names.count).joined(separator: " ")
+          #expect(String(output.characters) == expected)
+        }
+      }
+      for names in prefetchPosts {
+        let (text, facets) = Self.makePost(names: names)
+        group.addTask {
+          await renderer.prefetch(text: text, facets: facets, allowAdult: false)
+        }
+      }
+    }
+
+    let snapshot = SharedLimiterURLProtocol.snapshot()
+    #expect(snapshot.maxInFlight <= 4)
+    #expect(snapshot.requested.count == 10)
+  }
+
+  @Test("cancelling queued enrich and prefetch waiters returns promptly without leaking permits")
+  func cancellingQueuedWaitersReturnsPromptlyWithoutLeakingPermits() async throws {
+    SharedLimiterURLProtocol.reset(holdPrefix: ":h")
+    let config = URLSessionConfiguration.ephemeral
+    config.httpMaximumConnectionsPerHost = 12
+    config.protocolClasses = [SharedLimiterURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+      SharedLimiterURLProtocol.deliverAllHeld()
+      session.invalidateAndCancel()
+      SharedLimiterURLProtocol.reset(holdPrefix: nil)
+    }
+
+    let renderer = BluemojiRenderer(
+      configuration: BluemojiConfiguration(
+        maximumConcurrentOperations: 4,
+        maximumConcurrentGlyphForges: 2),
+      session: session)
+
+    // Saturate all 4 shared operation permits with held requests.
+    let heldTasks = [":h1:", ":h2:", ":h3:", ":h4:"].map { name in
+      let (text, facets) = Self.makePost(names: [name])
+      return Task {
+        await renderer.enrich(
+          AttributedString(text), text: text, facets: facets, allowAdult: false)
+      }
+    }
+
+    while SharedLimiterURLProtocol.heldCount() < 4 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+
+    // Queue an enrich and a prefetch call behind the saturated limiter.
+    let (queuedEnrichText, queuedEnrichFacets) = Self.makePost(names: [":q1:"])
+    let (queuedPrefetchText, queuedPrefetchFacets) = Self.makePost(names: [":q2:"])
+    let queuedEnrichTask = Task {
+      await renderer.enrich(
+        AttributedString(queuedEnrichText),
+        text: queuedEnrichText,
+        facets: queuedEnrichFacets,
+        allowAdult: false)
+    }
+    let queuedPrefetchTask = Task {
+      await renderer.prefetch(
+        text: queuedPrefetchText, facets: queuedPrefetchFacets, allowAdult: false)
+    }
+
+    try await Task.sleep(for: .milliseconds(25))
+    let beforeCancel = SharedLimiterURLProtocol.snapshot().requested
+    #expect(!beforeCancel.contains(":q1:"))
+    #expect(!beforeCancel.contains(":q2:"))
+
+    // Cancel both queued waiters; they must return promptly without starting requests.
+    queuedEnrichTask.cancel()
+    queuedPrefetchTask.cancel()
+    let cancelledEnrichOutput = await queuedEnrichTask.value
+    await queuedPrefetchTask.value
+    #expect(String(cancelledEnrichOutput.characters) == queuedEnrichText)
+
+    let afterCancel = SharedLimiterURLProtocol.snapshot().requested
+    #expect(!afterCancel.contains(":q1:"))
+    #expect(!afterCancel.contains(":q2:"))
+
+    // Release the 4 held tasks.
+    SharedLimiterURLProtocol.deliverAllHeld()
+    for task in heldTasks {
+      let output = await task.value
+      #expect(String(output.characters) == "\u{FFFC}")
+    }
+
+    // Verify all 4 permits are available again (zero leaked permits) by holding 4 new requests.
+    SharedLimiterURLProtocol.reset(holdPrefix: ":p")
+    let verifyTasks = [":p1:", ":p2:", ":p3:", ":p4:"].map { name in
+      let (text, facets) = Self.makePost(names: [name])
+      return Task {
+        await renderer.enrich(
+          AttributedString(text), text: text, facets: facets, allowAdult: false)
+      }
+    }
+
+    while SharedLimiterURLProtocol.heldCount() < 4 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(SharedLimiterURLProtocol.heldCount() == 4)
+
+    SharedLimiterURLProtocol.deliverAllHeld()
+    for task in verifyTasks {
+      let output = await task.value
+      #expect(String(output.characters) == "\u{FFFC}")
+    }
+  }
+
+  private static func makePost(names: [String]) -> (String, [AppBskyRichtextFacet]) {
+    let text = names.joined(separator: " ")
+    var facets: [AppBskyRichtextFacet] = []
+    var byteOffset = 0
+    for name in names {
+      let end = byteOffset + name.utf8.count
+      facets.append(EnrichTests.facet(name: name, byteStart: byteOffset, byteEnd: end))
+      byteOffset = end + 1
+    }
+    return (text, facets)
+  }
+}
+
+private final class SharedLimiterURLProtocol: URLProtocol {
+  private static let lock = NSLock()
+  nonisolated(unsafe) static var holdPrefix: String?
+  nonisolated(unsafe) static var held: [SharedLimiterURLProtocol] = []
+  nonisolated(unsafe) static var delayed: [UInt64: SharedLimiterURLProtocol] = [:]
+  nonisolated(unsafe) static var nextDelayID: UInt64 = 0
+  nonisolated(unsafe) static var inFlight = 0
+  nonisolated(unsafe) static var maxInFlight = 0
+  nonisolated(unsafe) static var requested: [String] = []
+
+  private let stopped = Mutex(false)
+
+  static func reset(holdPrefix: String?) {
+    lock.lock()
+    defer { lock.unlock() }
+    self.holdPrefix = holdPrefix
+    held.removeAll()
+    delayed.removeAll()
+    inFlight = 0
+    maxInFlight = 0
+    requested.removeAll()
+  }
+
+  static func snapshot() -> (maxInFlight: Int, requested: [String]) {
+    lock.lock()
+    defer { lock.unlock() }
+    return (maxInFlight, requested)
+  }
+
+  static func heldCount() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return held.count
+  }
+
+  static func deliverAllHeld() {
+    let toDeliver: [SharedLimiterURLProtocol] = {
+      lock.lock()
+      defer { lock.unlock() }
+      let items = held
+      held.removeAll()
+      inFlight = max(0, inFlight - items.count)
+      return items
+    }()
+    for proto in toDeliver {
+      proto.deliverGetItem()
+    }
+  }
+
+  private static func deliverDelayed(id: UInt64) {
+    let proto: SharedLimiterURLProtocol? = {
+      lock.lock()
+      defer { lock.unlock() }
+      guard let active = delayed.removeValue(forKey: id) else { return nil }
+      inFlight = max(0, inFlight - 1)
+      return active
+    }()
+    proto?.deliverGetItem()
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    if url.path.contains("/img/") {
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: EnrichTests.samplePNG())
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    guard url.path.contains("getItem") else {
+      let response = HTTPURLResponse(
+        url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    let name = query.first(where: { $0.name == "name" })?.value ?? ""
+
+    Self.lock.lock()
+    Self.requested.append(name)
+    Self.inFlight += 1
+    Self.maxInFlight = max(Self.maxInFlight, Self.inFlight)
+    let shouldHold = Self.holdPrefix.map { name.hasPrefix($0) } ?? false
+    if shouldHold {
+      Self.held.append(self)
+      Self.lock.unlock()
+      return
+    }
+    Self.nextDelayID &+= 1
+    let delayID = Self.nextDelayID
+    Self.delayed[delayID] = self
+    Self.lock.unlock()
+
+    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) {
+      Self.deliverDelayed(id: delayID)
+    }
+  }
+
+  override func stopLoading() {
+    stopped.withLock { $0 = true }
+    Self.lock.lock()
+    if let index = Self.held.firstIndex(where: { $0 === self }) {
+      Self.held.remove(at: index)
+      Self.inFlight = max(0, Self.inFlight - 1)
+    }
+    if let entry = Self.delayed.first(where: { $0.value === self }) {
+      Self.delayed.removeValue(forKey: entry.key)
+      Self.inFlight = max(0, Self.inFlight - 1)
+    }
+    Self.lock.unlock()
+  }
+
+  private func deliverGetItem() {
+    guard !stopped.withLock({ $0 }), let url = request.url else { return }
+    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    let name = query.first(where: { $0.name == "name" })?.value ?? ":s1:"
+    let key = name.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+    let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: nil,
+      headerFields: ["Content-Type": "application/json"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(
+      self, didLoad: EnrichTests.getItemJSON(name: name, recordKey: key, adult: false))
+    client?.urlProtocolDidFinishLoading(self)
+  }
 }

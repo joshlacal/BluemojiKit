@@ -7,10 +7,23 @@ public struct BluemojiConfiguration: Sendable {
   public var host: URL
   /// Longer-edge pixel cap passed to the glyph forge.
   public var maximumDimension: CGFloat
+  /// Shared maximum number of concurrent uncached verification/glyph operations across
+  /// `enrich` and `prefetch` calls on a single ``BluemojiRenderer`` (default `4`).
+  public var maximumConcurrentOperations: Int
+  /// Maximum number of concurrent synchronous glyph forges executed on the dedicated
+  /// non-cooperative worker queue (default `2`).
+  public var maximumConcurrentGlyphForges: Int
 
-  public init(host: URL = URL(string: "https://moji.blue")!, maximumDimension: CGFloat = 512) {
+  public init(
+    host: URL = URL(string: "https://moji.blue")!,
+    maximumDimension: CGFloat = 512,
+    maximumConcurrentOperations: Int = 4,
+    maximumConcurrentGlyphForges: Int = 2
+  ) {
     self.host = host
     self.maximumDimension = maximumDimension
+    self.maximumConcurrentOperations = max(1, maximumConcurrentOperations)
+    self.maximumConcurrentGlyphForges = max(1, maximumConcurrentGlyphForges)
   }
 
   func validatedHost() throws -> URL {
