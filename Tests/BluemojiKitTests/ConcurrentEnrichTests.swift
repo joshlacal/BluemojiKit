@@ -130,31 +130,31 @@ private final class ConcurrentEnrichURLProtocol: URLProtocol {
 
 private final class BatchCancelURLProtocol: URLProtocol {
   private static let lock = NSLock()
+  private static let heldNames: Set<String> = [":b1:", ":b2:", ":b3:", ":b4:"]
   static let requestedNames = Mutex<[String]>([])
   static let heldStarted = Mutex(0)
-  static let heldStopped = Mutex(0)
-  nonisolated(unsafe) static var heldProtocol: BatchCancelURLProtocol?
+  static let b1Stopped = Mutex(0)
+  nonisolated(unsafe) static var heldProtocols: [String: BatchCancelURLProtocol] = [:]
 
   private let stopped = Mutex(false)
+  private let requestName = Mutex<String?>(nil)
 
   static func reset() {
     requestedNames.withLock { $0.removeAll() }
     heldStarted.withLock { $0 = 0 }
-    heldStopped.withLock { $0 = 0 }
+    b1Stopped.withLock { $0 = 0 }
     lock.lock()
-    heldProtocol = nil
+    heldProtocols.removeAll()
     lock.unlock()
   }
 
-  static func deliverHeld() {
+  static func deliverHeld(name: String) {
     let proto: BatchCancelURLProtocol? = {
       lock.lock()
       defer { lock.unlock() }
-      let active = heldProtocol
-      heldProtocol = nil
-      return active
+      return heldProtocols.removeValue(forKey: name)
     }()
-    proto?.deliverGetItem(name: ":b1:")
+    proto?.deliverGetItem(name: name)
   }
 
   override class func canInit(with request: URLRequest) -> Bool { true }
@@ -183,9 +183,10 @@ private final class BatchCancelURLProtocol: URLProtocol {
     let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let name = query.first(where: { $0.name == "name" })?.value ?? ""
     Self.requestedNames.withLock { $0.append(name) }
-    if name == ":b1:" {
+    if Self.heldNames.contains(name) {
+      requestName.withLock { $0 = name }
       Self.lock.lock()
-      Self.heldProtocol = self
+      Self.heldProtocols[name] = self
       Self.lock.unlock()
       Self.heldStarted.withLock { $0 += 1 }
       return
@@ -195,13 +196,147 @@ private final class BatchCancelURLProtocol: URLProtocol {
 
   override func stopLoading() {
     stopped.withLock { $0 = true }
+    let name = requestName.withLock { $0 }
+    guard let name else { return }
     Self.lock.lock()
-    if Self.heldProtocol === self {
-      Self.heldProtocol = nil
-      Self.lock.unlock()
-      Self.heldStopped.withLock { $0 += 1 }
-    } else {
-      Self.lock.unlock()
+    let wasHeld = Self.heldProtocols[name] === self
+    if wasHeld {
+      Self.heldProtocols.removeValue(forKey: name)
+    }
+    Self.lock.unlock()
+    if wasHeld, name == ":b1:" {
+      Self.b1Stopped.withLock { $0 += 1 }
+    }
+  }
+
+  private func deliverGetItem(name: String) {
+    guard !stopped.withLock({ $0 }), let url = request.url else { return }
+    let key = name.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+    let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: nil,
+      headerFields: ["Content-Type": "application/json"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(
+      self, didLoad: EnrichTests.getItemJSON(name: name, recordKey: key, adult: false))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+}
+
+private final class SlidingWindowURLProtocol: URLProtocol {
+  private struct Box: @unchecked Sendable {
+    let proto: SlidingWindowURLProtocol
+  }
+
+  private struct State: Sendable {
+    var heldName: String?
+    var heldProtocol: Box?
+    var heldStarted = false
+    var inFlight = 0
+    var maxInFlight = 0
+    var requestedNames: [String] = []
+    var completedNames: Set<String> = []
+  }
+
+  private static let state = Mutex(State())
+  private let stopped = Mutex(false)
+  private let activeGetItem = Mutex(false)
+
+  static func reset(heldName: String?) {
+    state.withLock { state in
+      state.heldName = heldName
+      state.heldProtocol = nil
+      state.heldStarted = false
+      state.inFlight = 0
+      state.maxInFlight = 0
+      state.requestedNames.removeAll()
+      state.completedNames.removeAll()
+    }
+  }
+
+  static func snapshot() -> (
+    heldStarted: Bool,
+    maxInFlight: Int,
+    requestedNames: [String],
+    completedNames: Set<String>
+  ) {
+    state.withLock { state in
+      (state.heldStarted, state.maxInFlight, state.requestedNames, state.completedNames)
+    }
+  }
+
+  static func deliverHeld() {
+    let target: (Box, String)? = state.withLock { state in
+      guard let held = state.heldProtocol, let name = state.heldName else { return nil }
+      state.heldProtocol = nil
+      state.inFlight = max(0, state.inFlight - 1)
+      state.completedNames.insert(name)
+      return (held, name)
+    }
+    if let (box, name) = target {
+      box.proto.activeGetItem.withLock { $0 = false }
+      box.proto.deliverGetItem(name: name)
+    }
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    if url.path.contains("/img/") {
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: EnrichTests.samplePNG())
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    guard url.path.contains("getItem") else {
+      let response = HTTPURLResponse(
+        url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    let name = query.first(where: { $0.name == "name" })?.value ?? ""
+    let shouldHold = Self.state.withLock { state -> Bool in
+      state.requestedNames.append(name)
+      state.inFlight += 1
+      state.maxInFlight = max(state.maxInFlight, state.inFlight)
+      if state.heldName == name {
+        state.heldProtocol = Box(proto: self)
+        state.heldStarted = true
+        return true
+      }
+      state.inFlight = max(0, state.inFlight - 1)
+      state.completedNames.insert(name)
+      return false
+    }
+    if shouldHold {
+      activeGetItem.withLock { $0 = true }
+      return
+    }
+    deliverGetItem(name: name)
+  }
+
+  override func stopLoading() {
+    stopped.withLock { $0 = true }
+    let wasActive = activeGetItem.withLock { active -> Bool in
+      let previous = active
+      active = false
+      return previous
+    }
+    if wasActive {
+      Self.state.withLock { state in
+        if state.heldProtocol?.proto === self {
+          state.heldProtocol = nil
+        }
+        state.inFlight = max(0, state.inFlight - 1)
+      }
     }
   }
 
@@ -220,6 +355,20 @@ private final class BatchCancelURLProtocol: URLProtocol {
 
 @Suite("Concurrent Enrich", .serialized)
 struct ConcurrentEnrichTests {
+  private static func post(for names: [String], prefix: String = "") -> (
+    text: String, facets: [AppBskyRichtextFacet]
+  ) {
+    let text = prefix + names.joined(separator: " ")
+    var facets: [AppBskyRichtextFacet] = []
+    var byteOffset = prefix.utf8.count
+    for name in names {
+      let end = byteOffset + name.utf8.count
+      facets.append(EnrichTests.facet(name: name, byteStart: byteOffset, byteEnd: end))
+      byteOffset = end + 1
+    }
+    return (text, facets)
+  }
+
   @Test("multiple distinct claims resolve concurrently and deduplicate repeated keys")
   func concurrentMultiEmojiEnrichment() async {
     ConcurrentEnrichURLProtocol.reset(barrierCount: 4)
@@ -234,14 +383,7 @@ struct ConcurrentEnrichTests {
 
     let renderer = BluemojiRenderer(session: session)
     let names = [":e1:", ":e2:", ":e3:", ":e4:", ":e1:"]
-    let text = "hi " + names.joined(separator: " ")
-    var facets: [AppBskyRichtextFacet] = []
-    var byteOffset = "hi ".utf8.count
-    for name in names {
-      let end = byteOffset + name.utf8.count
-      facets.append(EnrichTests.facet(name: name, byteStart: byteOffset, byteEnd: end))
-      byteOffset = end + 1
-    }
+    let (text, facets) = Self.post(for: names, prefix: "hi ")
 
     let output = await renderer.enrich(
       AttributedString(text), text: text, facets: facets, allowAdult: false)
@@ -253,7 +395,7 @@ struct ConcurrentEnrichTests {
     #expect(Set(snapshot.getItemRequests) == Set([":e1:", ":e2:", ":e3:", ":e4:"]))
   }
 
-  @Test("cancelling in-flight enrich stops further batches without cancelling shared cache reads")
+  @Test("cancelling in-flight enrich stops further queued items without cancelling shared reads")
   func cancellingInFlightEnrichStopsFurtherBatchesAndPreservesSharedCache() async throws {
     BatchCancelURLProtocol.reset()
     let config = URLSessionConfiguration.ephemeral
@@ -267,14 +409,7 @@ struct ConcurrentEnrichTests {
 
     let renderer = BluemojiRenderer(session: session)
     let names = [":b1:", ":b2:", ":b3:", ":b4:", ":b5:", ":b6:"]
-    let post1Text = names.joined(separator: " ")
-    var post1Facets: [AppBskyRichtextFacet] = []
-    var byteOffset = 0
-    for name in names {
-      let end = byteOffset + name.utf8.count
-      post1Facets.append(EnrichTests.facet(name: name, byteStart: byteOffset, byteEnd: end))
-      byteOffset = end + 1
-    }
+    let (post1Text, post1Facets) = Self.post(for: names)
 
     let post2Text = "hi :b1:"
     let post2Facet = EnrichTests.facet(name: ":b1:", byteStart: 3, byteEnd: 3 + ":b1:".utf8.count)
@@ -283,7 +418,7 @@ struct ConcurrentEnrichTests {
       await renderer.enrich(
         AttributedString(post1Text), text: post1Text, facets: post1Facets, allowAdult: false)
     }
-    while BatchCancelURLProtocol.heldStarted.withLock({ $0 }) == 0 {
+    while BatchCancelURLProtocol.heldStarted.withLock({ $0 }) < 4 {
       try await Task.sleep(for: .milliseconds(5))
     }
 
@@ -296,9 +431,9 @@ struct ConcurrentEnrichTests {
     post1Task.cancel()
     let post1Result = await post1Task.value
     #expect(String(post1Result.characters) == post1Text)
-    #expect(BatchCancelURLProtocol.heldStopped.withLock { $0 } == 0)
+    #expect(BatchCancelURLProtocol.b1Stopped.withLock { $0 } == 0)
 
-    BatchCancelURLProtocol.deliverHeld()
+    BatchCancelURLProtocol.deliverHeld(name: ":b1:")
     let post2Result = await post2Task.value
     #expect(String(post2Result.characters) == "hi \u{FFFC}")
 
@@ -306,5 +441,147 @@ struct ConcurrentEnrichTests {
     #expect(requested.filter { $0 == ":b1:" }.count == 1)
     #expect(!requested.contains(":b5:"))
     #expect(!requested.contains(":b6:"))
+  }
+
+  @Test("stalled lookup in 6-item enrich does not block items 5 and 6 on remaining slots")
+  func slidingWindowEnrichContinuesPastStalledLookup() async throws {
+    SlidingWindowURLProtocol.reset(heldName: ":w1:")
+    let config = URLSessionConfiguration.ephemeral
+    config.httpMaximumConnectionsPerHost = 6
+    config.protocolClasses = [SlidingWindowURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+      session.invalidateAndCancel()
+      SlidingWindowURLProtocol.reset(heldName: nil)
+    }
+
+    let renderer = BluemojiRenderer(session: session)
+    let names = [":w1:", ":w2:", ":w3:", ":w4:", ":w5:", ":w6:"]
+    let (text, facets) = Self.post(for: names)
+
+    let enrichTask = Task {
+      await renderer.enrich(
+        AttributedString(text), text: text, facets: facets, allowAdult: false)
+    }
+
+    var attempts = 0
+    while attempts < 400 {
+      let snapshot = SlidingWindowURLProtocol.snapshot()
+      if snapshot.heldStarted,
+        snapshot.completedNames.contains(":w5:"),
+        snapshot.completedNames.contains(":w6:")
+      {
+        break
+      }
+      try await Task.sleep(for: .milliseconds(5))
+      attempts += 1
+    }
+
+    let midSnapshot = SlidingWindowURLProtocol.snapshot()
+    #expect(midSnapshot.heldStarted)
+    #expect(midSnapshot.completedNames.contains(":w5:"))
+    #expect(midSnapshot.completedNames.contains(":w6:"))
+    #expect(midSnapshot.maxInFlight <= BluemojiRenderer.enrichBatchSize)
+
+    SlidingWindowURLProtocol.deliverHeld()
+    let output = await enrichTask.value
+    #expect(String(output.characters) == "\u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC}")
+
+    let finalSnapshot = SlidingWindowURLProtocol.snapshot()
+    #expect(Set(finalSnapshot.requestedNames) == Set(names))
+    #expect(finalSnapshot.maxInFlight <= BluemojiRenderer.enrichBatchSize)
+  }
+
+  @Test("stalled lookup in 6-item prefetch does not block items 5 and 6 and warm keys are skipped")
+  func slidingWindowPrefetchContinuesPastStalledLookupAndSkipsWarmKeys() async throws {
+    SlidingWindowURLProtocol.reset(heldName: ":p1:")
+    let config = URLSessionConfiguration.ephemeral
+    config.httpMaximumConnectionsPerHost = 6
+    config.protocolClasses = [SlidingWindowURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+      session.invalidateAndCancel()
+      SlidingWindowURLProtocol.reset(heldName: nil)
+    }
+
+    let renderer = BluemojiRenderer(session: session)
+    let names = [":p1:", ":p2:", ":p3:", ":p4:", ":p5:", ":p6:"]
+    let (text, facets) = Self.post(for: names)
+    let (tailText, tailFacets) = Self.post(for: [":p5:", ":p6:"])
+
+    let prefetchTask = Task {
+      await renderer.prefetch(text: text, facets: facets, allowAdult: false)
+    }
+
+    var attempts = 0
+    while attempts < 400 {
+      let cachedTail = renderer.enrichCached(
+        AttributedString(tailText), text: tailText, facets: tailFacets, allowAdult: false)
+      if cachedTail.isComplete, SlidingWindowURLProtocol.snapshot().heldStarted {
+        break
+      }
+      try await Task.sleep(for: .milliseconds(5))
+      attempts += 1
+    }
+
+    let cachedTail = renderer.enrichCached(
+      AttributedString(tailText), text: tailText, facets: tailFacets, allowAdult: false)
+    #expect(cachedTail.isComplete)
+    #expect(String(cachedTail.attributedString.characters) == "\u{FFFC} \u{FFFC}")
+
+    let midSnapshot = SlidingWindowURLProtocol.snapshot()
+    #expect(midSnapshot.heldStarted)
+    #expect(midSnapshot.completedNames.contains(":p5:"))
+    #expect(midSnapshot.completedNames.contains(":p6:"))
+    #expect(midSnapshot.maxInFlight <= BluemojiRenderer.enrichBatchSize)
+
+    SlidingWindowURLProtocol.deliverHeld()
+    await prefetchTask.value
+
+    let fullCached = renderer.enrichCached(
+      AttributedString(text), text: text, facets: facets, allowAdult: false)
+    #expect(fullCached.isComplete)
+    #expect(
+      String(fullCached.attributedString.characters)
+        == "\u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC}")
+
+    // Re-prefetching already-warm keys skips all network lookups synchronously.
+    SlidingWindowURLProtocol.reset(heldName: nil)
+    await renderer.prefetch(text: text, facets: facets, allowAdult: false)
+    #expect(SlidingWindowURLProtocol.snapshot().requestedNames.isEmpty)
+  }
+
+  @Test("warm cached items in enrich do not consume concurrency slots or block behind misses")
+  func warmCachedItemsDoNotConsumeConcurrencySlots() async {
+    ConcurrentEnrichURLProtocol.reset(barrierCount: 4)
+    let config = URLSessionConfiguration.ephemeral
+    config.httpMaximumConnectionsPerHost = 6
+    config.protocolClasses = [ConcurrentEnrichURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+      session.invalidateAndCancel()
+      ConcurrentEnrichURLProtocol.reset(barrierCount: 4)
+    }
+
+    let renderer = BluemojiRenderer(session: session)
+    let warmNames = [":c1:", ":c2:", ":c3:", ":c4:"]
+    let (warmText, warmFacets) = Self.post(for: warmNames)
+    await renderer.prefetch(text: warmText, facets: warmFacets, allowAdult: false)
+
+    // Reset the 4-way barrier and enrich a post with 4 warm hits followed by 4 misses.
+    // All 4 misses must fill the 4 concurrency slots concurrently with zero requests for warm keys.
+    ConcurrentEnrichURLProtocol.reset(barrierCount: 4)
+    let mixedNames = warmNames + [":m1:", ":m2:", ":m3:", ":m4:"]
+    let (mixedText, mixedFacets) = Self.post(for: mixedNames)
+    let output = await renderer.enrich(
+      AttributedString(mixedText), text: mixedText, facets: mixedFacets, allowAdult: false)
+    #expect(
+      String(output.characters)
+        == "\u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC} \u{FFFC}")
+
+    let snapshot = ConcurrentEnrichURLProtocol.snapshot()
+    #expect(snapshot.maxInFlight == 4)
+    #expect(snapshot.getItemRequests.count == 4)
+    #expect(Set(snapshot.getItemRequests) == Set([":m1:", ":m2:", ":m3:", ":m4:"]))
   }
 }

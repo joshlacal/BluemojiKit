@@ -177,48 +177,53 @@ public struct BluemojiCatalog: Sendable {
     return BluemojiPage(items: items, cursor: cursor)
   }
 
+  private struct TrendingCandidate: Sendable {
+    let index: Int
+    let did: String
+    let name: String
+    let key: String
+    let uri: ATProtocolURI
+  }
+
   // Trending returns reaction references without sticker metadata. Hydrate a
   // small, bounded window in parallel and preserve the server's ranking.
   private func trending(allowAdult: Bool) async throws -> BluemojiPage {
     let output: BlueMojiFeedGetTrending.Output = try await read(
       BlueMojiFeedGetTrending.typeIdentifier, ["limit": "12"])
-    var items = [BluemojiItem]()
-    var firstError: Error?
-    let candidates = output.items.prefix(12)
-    for start in stride(from: 0, to: candidates.count, by: 4) {
-      try Task.checkCancellation()
-      let batch = candidates.dropFirst(start).prefix(4)
-      let results = await withTaskGroup(of: (Int, Result<BluemojiItem, Error>).self) { group in
-        for (index, row) in batch.enumerated() {
-          let ref = row.emoji
-          guard allowAdult || ref.adultOnly != true,
-            ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
-            let key = ref.uri.recordKey
-          else { continue }
-          group.addTask {
-            do {
-              let item = try await resolve(
-                did: ref.uri.authority, name: ref.name, key: key, allowAdult: allowAdult)
-              guard item.reference.uri == ref.uri else { throw BluemojiError.unavailable }
-              return (index, .success(item))
-            } catch {
-              return (index, .failure(error))
-            }
-          }
-        }
-        var results = [(Int, Result<BluemojiItem, Error>)]()
-        for await result in group { results.append(result) }
-        return results.sorted { $0.0 < $1.0 }
-      }
-      for (_, result) in results {
-        switch result {
-        case .success(let item): items.append(item)
-        case .failure(BluemojiError.unavailable): continue
-        case .failure(let error): firstError = firstError ?? error
-        }
+    try Task.checkCancellation()
+    let candidates: [TrendingCandidate] = output.items.prefix(12).enumerated().compactMap {
+      index, row in
+      let ref = row.emoji
+      guard allowAdult || ref.adultOnly != true,
+        ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
+        let key = ref.uri.recordKey
+      else { return nil }
+      return TrendingCandidate(
+        index: index, did: ref.uri.authority, name: ref.name, key: key, uri: ref.uri)
+    }
+
+    let results = await BoundedConcurrency.map(candidates, maxConcurrency: 4) {
+      candidate -> (Int, Result<BluemojiItem, Error>) in
+      do {
+        let item = try await self.resolve(
+          did: candidate.did, name: candidate.name, key: candidate.key, allowAdult: allowAdult)
+        guard item.reference.uri == candidate.uri else { throw BluemojiError.unavailable }
+        return (candidate.index, .success(item))
+      } catch {
+        return (candidate.index, .failure(error))
       }
     }
     try Task.checkCancellation()
+
+    var items = [BluemojiItem]()
+    var firstError: Error?
+    for (_, result) in results.sorted(by: { $0.0 < $1.0 }) {
+      switch result {
+      case .success(let item): items.append(item)
+      case .failure(BluemojiError.unavailable): continue
+      case .failure(let error): firstError = firstError ?? error
+      }
+    }
     if items.isEmpty, let firstError { throw firstError }
     return BluemojiPage(items: items, cursor: nil)
   }

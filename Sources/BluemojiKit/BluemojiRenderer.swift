@@ -36,6 +36,12 @@ public actor BluemojiRenderer {
     let charEnd: Int
   }
 
+  private enum CachedResolution {
+    case hit(NSAdaptiveImageGlyph)
+    case terminalMiss
+    case needsFetch
+  }
+
   private struct Replacement {
     let charStart: Int
     let charEnd: Int
@@ -113,24 +119,18 @@ public actor BluemojiRenderer {
     var replacements: [Replacement] = []
     var isComplete = true
     for claim in validated {
-      guard
-        let itemResult = catalog.cachedVerifiedItemResult(
-          did: claim.key.did, name: claim.key.name, record: claim.key.record)
-      else {
-        isComplete = false
+      switch Self.cachedResolution(
+        for: claim.key, allowAdult: allowAdult, catalog: catalog, glyphCache: glyphCache)
+      {
+      case .hit(let glyph):
+        if let run = AttributedString(adaptiveImageGlyph: glyph) {
+          replacements.append(
+            Replacement(charStart: claim.charStart, charEnd: claim.charEnd, run: run))
+        }
+      case .terminalMiss:
         continue
-      }
-      guard case .success(let item) = itemResult else { continue }
-      if item.adultOnly && !allowAdult { continue }  // gate → keep :alias:
-      guard let key = Self.glyphKey(for: item) else { continue }
-      guard let glyphResult = glyphCache.cachedResult(for: key) else {
+      case .needsFetch:
         isComplete = false
-        continue
-      }
-      guard case .success(let glyph) = glyphResult else { continue }
-      if let run = AttributedString(adaptiveImageGlyph: glyph) {
-        replacements.append(
-          Replacement(charStart: claim.charStart, charEnd: claim.charEnd, run: run))
       }
     }
     return (Self.apply(replacements, to: base), isComplete)
@@ -211,30 +211,34 @@ public actor BluemojiRenderer {
     }
 
     var resolved: [ItemKey: NSAdaptiveImageGlyph] = [:]
-    for start in stride(from: 0, to: uniqueKeys.count, by: enrichBatchSize) {
-      guard !Task.isCancelled else { return base }
-      let batch = uniqueKeys[start..<min(start + enrichBatchSize, uniqueKeys.count)]
-      let batchResults = await withTaskGroup(of: (ItemKey, NSAdaptiveImageGlyph?).self) { group in
-        for key in batch {
-          group.addTask {
-            guard !Task.isCancelled,
-              let item = await verify(key, catalog: catalog),
-              !item.adultOnly || allowAdult,
-              !Task.isCancelled,
-              let glyph = await glyph(
-                for: item, glyphCache: glyphCache, configuration: configuration, catalog: catalog,
-                makeGlyph: makeGlyph)
-            else { return (key, nil) }
-            return (key, glyph)
-          }
-        }
-        var results: [(ItemKey, NSAdaptiveImageGlyph?)] = []
-        for await result in group {
-          results.append(result)
-        }
-        return results
+    var pendingKeys: [ItemKey] = []
+    for key in uniqueKeys {
+      switch cachedResolution(
+        for: key, allowAdult: allowAdult, catalog: catalog, glyphCache: glyphCache)
+      {
+      case .hit(let glyph):
+        resolved[key] = glyph
+      case .terminalMiss:
+        continue
+      case .needsFetch:
+        pendingKeys.append(key)
       }
-      for (key, glyph) in batchResults {
+    }
+
+    if !pendingKeys.isEmpty {
+      let fetched = await BoundedConcurrency.map(pendingKeys, maxConcurrency: enrichBatchSize) {
+        key -> (ItemKey, NSAdaptiveImageGlyph?) in
+        guard !Task.isCancelled,
+          let item = await verify(key, catalog: catalog),
+          !item.adultOnly || allowAdult,
+          !Task.isCancelled,
+          let glyph = await glyph(
+            for: item, glyphCache: glyphCache, configuration: configuration, catalog: catalog,
+            makeGlyph: makeGlyph)
+        else { return (key, nil) }
+        return (key, glyph)
+      }
+      for (key, glyph) in fetched {
         if let glyph {
           resolved[key] = glyph
         }
@@ -280,25 +284,46 @@ public actor BluemojiRenderer {
         }
       }
     }
-    guard !keys.isEmpty else { return }
-
-    for start in stride(from: 0, to: keys.count, by: enrichBatchSize) {
-      if Task.isCancelled { return }
-      let batch = keys[start..<min(start + enrichBatchSize, keys.count)]
-      await withTaskGroup(of: Void.self) { group in
-        for key in batch {
-          group.addTask {
-            await prefetchItem(
-              key,
-              allowAdult: allowAdult,
-              glyphCache: glyphCache,
-              configuration: configuration,
-              catalog: catalog,
-              makeGlyph: makeGlyph)
-          }
-        }
+    guard !Task.isCancelled else { return }
+    let pendingKeys = keys.filter { key in
+      switch cachedResolution(
+        for: key, allowAdult: allowAdult, catalog: catalog, glyphCache: glyphCache)
+      {
+      case .hit, .terminalMiss:
+        return false
+      case .needsFetch:
+        return true
       }
     }
+    guard !pendingKeys.isEmpty else { return }
+
+    await BoundedConcurrency.forEach(pendingKeys, maxConcurrency: enrichBatchSize) { key in
+      await prefetchItem(
+        key,
+        allowAdult: allowAdult,
+        glyphCache: glyphCache,
+        configuration: configuration,
+        catalog: catalog,
+        makeGlyph: makeGlyph)
+    }
+  }
+
+  private static func cachedResolution(
+    for key: ItemKey,
+    allowAdult: Bool,
+    catalog: BluemojiCatalog,
+    glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>
+  ) -> CachedResolution {
+    guard
+      let itemResult = catalog.cachedVerifiedItemResult(
+        did: key.did, name: key.name, record: key.record)
+    else { return .needsFetch }
+    guard case .success(let item) = itemResult else { return .terminalMiss }
+    if item.adultOnly && !allowAdult { return .terminalMiss }  // gate → keep :alias:
+    guard let glyphKey = glyphKey(for: item) else { return .terminalMiss }
+    guard let glyphResult = glyphCache.cachedResult(for: glyphKey) else { return .needsFetch }
+    guard case .success(let glyph) = glyphResult else { return .terminalMiss }
+    return .hit(glyph)
   }
 
   private static func prefetchItem(

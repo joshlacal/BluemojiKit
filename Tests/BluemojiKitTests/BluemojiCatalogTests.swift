@@ -258,6 +258,139 @@ private final class HoldChunkedDownloadProtocol: URLProtocol {
   }
 }
 
+private final class TrendingSlidingWindowURLProtocol: URLProtocol {
+  private struct Box: @unchecked Sendable {
+    let proto: TrendingSlidingWindowURLProtocol
+  }
+
+  private struct State: Sendable {
+    var heldKey: String?
+    var heldProtocol: Box?
+    var heldStarted = false
+    var inFlight = 0
+    var maxInFlight = 0
+    var completedKeys: Set<String> = []
+  }
+
+  private static let state = Mutex(State())
+  private let stopped = Mutex(false)
+  private let activeGetItem = Mutex(false)
+
+  static func reset(heldKey: String?) {
+    state.withLock { state in
+      state.heldKey = heldKey
+      state.heldProtocol = nil
+      state.heldStarted = false
+      state.inFlight = 0
+      state.maxInFlight = 0
+      state.completedKeys.removeAll()
+    }
+  }
+
+  static func snapshot() -> (heldStarted: Bool, maxInFlight: Int, completedKeys: Set<String>) {
+    state.withLock { state in
+      (state.heldStarted, state.maxInFlight, state.completedKeys)
+    }
+  }
+
+  static func deliverHeld() {
+    let target: (Box, String)? = state.withLock { state in
+      guard let held = state.heldProtocol, let key = state.heldKey else { return nil }
+      state.heldProtocol = nil
+      state.inFlight = max(0, state.inFlight - 1)
+      state.completedKeys.insert(key)
+      return (held, key)
+    }
+    if let (box, key) = target {
+      box.proto.activeGetItem.withLock { $0 = false }
+      box.proto.deliverGetItem(key: key)
+    }
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    if url.lastPathComponent == "blue.moji.feed.getTrending" {
+      let rows = (1...6).map { index in
+        let key = "t\(index)"
+        let itemURI = "at://\(BluemojiCatalogTests.did)/blue.moji.collection.item/\(key)"
+        return """
+          {"count":\(10 - index),"emoji":{"uri":"\(itemURI)","cid":"\(BluemojiCatalogTests.cid)",\
+          "name":":\(key):","formats":{"$type":"blue.moji.richtext.facet#formats_v1",\
+          "png_128":"\(BluemojiCatalogTests.asset)"}}}
+          """
+      }.joined(separator: ",")
+      let data = Data("{\"period\":\"week\",\"items\":[\(rows)]}".utf8)
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "application/json"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: data)
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    guard url.lastPathComponent == "blue.moji.collection.getItem" else {
+      let response = HTTPURLResponse(
+        url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    let key = query.first(where: { $0.name == "name" })?.value ?? ""
+    let shouldHold = Self.state.withLock { state -> Bool in
+      state.inFlight += 1
+      state.maxInFlight = max(state.maxInFlight, state.inFlight)
+      if state.heldKey == key {
+        state.heldProtocol = Box(proto: self)
+        state.heldStarted = true
+        return true
+      }
+      state.inFlight = max(0, state.inFlight - 1)
+      state.completedKeys.insert(key)
+      return false
+    }
+    if shouldHold {
+      activeGetItem.withLock { $0 = true }
+      return
+    }
+    deliverGetItem(key: key)
+  }
+
+  override func stopLoading() {
+    stopped.withLock { $0 = true }
+    let wasActive = activeGetItem.withLock { active -> Bool in
+      let previous = active
+      active = false
+      return previous
+    }
+    if wasActive {
+      Self.state.withLock { state in
+        if state.heldProtocol?.proto === self {
+          state.heldProtocol = nil
+        }
+        state.inFlight = max(0, state.inFlight - 1)
+      }
+    }
+  }
+
+  private func deliverGetItem(key: String) {
+    guard !stopped.withLock({ $0 }), let url = request.url else { return }
+    let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: nil,
+      headerFields: ["Content-Type": "application/json"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(
+      self, didLoad: EnrichTests.getItemJSON(name: ":\(key):", recordKey: key, adult: false))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+}
+
 @Suite("Public catalog and authenticated publishing")
 struct BluemojiCatalogTests {
   static let did = EnrichTests.did
@@ -873,6 +1006,50 @@ struct BluemojiCatalogTests {
     await #expect(throws: URLError.self) { try await throttled.search(query: "") }
     let removed = try await catalog(host: "removed.test").search(query: "")
     #expect(removed.items.isEmpty)
+  }
+
+  @Test func trendingHydratesThroughSlidingWindowAndPreservesOrder() async throws {
+    TrendingSlidingWindowURLProtocol.reset(heldKey: "t1")
+    let config = URLSessionConfiguration.ephemeral
+    config.httpMaximumConnectionsPerHost = 6
+    config.protocolClasses = [TrendingSlidingWindowURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+      session.invalidateAndCancel()
+      TrendingSlidingWindowURLProtocol.reset(heldKey: nil)
+    }
+
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://trending-window.test")!),
+      session: session)
+
+    let trendingTask = Task {
+      try await client.search(query: "")
+    }
+
+    var attempts = 0
+    while attempts < 400 {
+      let snapshot = TrendingSlidingWindowURLProtocol.snapshot()
+      if snapshot.heldStarted,
+        snapshot.completedKeys.contains("t5"),
+        snapshot.completedKeys.contains("t6")
+      {
+        break
+      }
+      try await Task.sleep(for: .milliseconds(5))
+      attempts += 1
+    }
+
+    let midSnapshot = TrendingSlidingWindowURLProtocol.snapshot()
+    #expect(midSnapshot.heldStarted)
+    #expect(midSnapshot.completedKeys.contains("t5"))
+    #expect(midSnapshot.completedKeys.contains("t6"))
+    #expect(midSnapshot.maxInFlight <= 4)
+
+    TrendingSlidingWindowURLProtocol.deliverHeld()
+    let page = try await trendingTask.value
+    #expect(page.items.map(\.name) == [":t1:", ":t2:", ":t3:", ":t4:", ":t5:", ":t6:"])
+    #expect(TrendingSlidingWindowURLProtocol.snapshot().maxInFlight <= 4)
   }
 
   @Test func sharedReadsDeduplicateAndRetryFailures() async throws {
