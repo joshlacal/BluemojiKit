@@ -12,7 +12,12 @@ let package = Package(
     .package(
       url: "https://github.com/joshlacal/PetrelBluemoji.git",
       revision: "3f4b3127f8406ede1409c88b81d7675d1940a2de"),
-    .package(url: "https://github.com/joshlacal/AdaptiveGlyphKit.git", from: "0.1.0"),
+    // Use the tested AdaptiveGlyphKit revision with default description-scoped
+    // identifier isolation until its next release. Replace the revision with a
+    // version requirement before tagging BluemojiKit.
+    .package(
+      url: "https://github.com/joshlacal/AdaptiveGlyphKit.git",
+      revision: "6db2c51d60210375ed9839bcaa96b70308530f46"),
   ],
   targets: [
     .target(
