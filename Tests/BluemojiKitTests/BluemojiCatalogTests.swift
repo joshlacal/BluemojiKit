@@ -258,6 +258,46 @@ private final class HoldChunkedDownloadProtocol: URLProtocol {
   }
 }
 
+private final class RenditionProtocol: BaseStubURLProtocol {
+  static let requestedPaths = Mutex<[String]>([])
+
+  static func reset() {
+    requestedPaths.withLock { $0.removeAll() }
+  }
+
+  override func response(for request: URLRequest) -> (Int, Data, [String: String]?)? {
+    guard let url = request.url else { return nil }
+    Self.requestedPaths.withLock { $0.append(url.path) }
+    switch url.lastPathComponent {
+    case "blue.moji.collection.getItem":
+      let pngBlob = """
+        {"ref":{"$link":"\(BluemojiCatalogTests.asset)"},"size":\(EnrichTests.samplePNG().count),\
+        "$type":"blob","mimeType":"image/png"}
+        """
+      let webpBlob = """
+        {"ref":{"$link":"\(EnrichTests.webpCID)"},"size":\(EnrichTests.sampleWebPData.count),\
+        "$type":"blob","mimeType":"image/webp"}
+        """
+      let body = """
+        {"uri":"\(BluemojiCatalogTests.uri)","item":{\
+        "uri":"\(BluemojiCatalogTests.uri)","did":"\(BluemojiCatalogTests.did)",\
+        "name":":test1:","cid":"\(BluemojiCatalogTests.cid)","adultOnly":false,\
+        "formats":{"$type":"blue.moji.collection.item#formats_v1",\
+        "png_128":\(pngBlob),"webp_128":\(webpBlob)},\
+        "stickerFormats":{"$type":"blue.moji.collection.item#stickerFormats_v0",\
+        "png_512":\(pngBlob),"webp_512":\(webpBlob)}}}
+        """
+      return (200, Data(body.utf8), ["Content-Type": "application/json"])
+    case EnrichTests.webpCID:
+      return (200, EnrichTests.sampleWebPData, ["Content-Type": "image/webp"])
+    case BluemojiCatalogTests.asset:
+      return (200, EnrichTests.samplePNG(), ["Content-Type": "image/png"])
+    default:
+      return (404, Data(), nil)
+    }
+  }
+}
+
 @Suite("Public catalog and authenticated publishing")
 struct BluemojiCatalogTests {
   static let did = EnrichTests.did
@@ -1504,6 +1544,266 @@ struct BluemojiCatalogTests {
       } throws: { error in
         (error as? URLError)?.code == .badServerResponse
       }
+    }
+  }
+
+  private static func makeItemView(
+    png128: String? = nil,
+    webp128: String? = nil,
+    gif128: String? = nil,
+    apng128: String? = nil,
+    png512: String? = nil,
+    webp512: String? = nil,
+    gif512: String? = nil,
+    apng512: String? = nil
+  ) throws -> BlueMojiCollectionItem.ItemView {
+    func blobJSON(_ cid: String, mimeType: String) -> String {
+      """
+      {"ref":{"$link":"\(cid)"},"size":128,"$type":"blob","mimeType":"\(mimeType)"}
+      """
+    }
+    var inlineFields = [#""$type":"blue.moji.collection.item#formats_v1""#]
+    if let png128 { inlineFields.append(#""png_128":\#(blobJSON(png128, mimeType: "image/png"))"#) }
+    if let webp128 {
+      inlineFields.append(#""webp_128":\#(blobJSON(webp128, mimeType: "image/webp"))"#)
+    }
+    if let gif128 { inlineFields.append(#""gif_128":\#(blobJSON(gif128, mimeType: "image/gif"))"#) }
+    if let apng128 {
+      inlineFields.append(#""apng_128":\#(blobJSON(apng128, mimeType: "image/apng"))"#)
+    }
+
+    var stickerSegment = ""
+    let stickerPairs: [(String, String?, String)] = [
+      ("png_512", png512, "image/png"),
+      ("webp_512", webp512, "image/webp"),
+      ("gif_512", gif512, "image/gif"),
+      ("apng_512", apng512, "image/apng"),
+    ]
+    let stickerEntries = stickerPairs.compactMap { key, cid, mime -> String? in
+      guard let cid else { return nil }
+      return #""\#(key)":\#(blobJSON(cid, mimeType: mime))"#
+    }
+    if !stickerEntries.isEmpty {
+      let fields =
+        [#""$type":"blue.moji.collection.item#stickerFormats_v0""#] + stickerEntries
+      stickerSegment = #","stickerFormats":{\#(fields.joined(separator: ","))}"#
+    }
+
+    let json = """
+      {"uri":"\(Self.uri)","did":"\(Self.did)","name":":test1:","cid":"\(Self.cid)",\
+      "adultOnly":false,"formats":{\(inlineFields.joined(separator: ","))}\(stickerSegment)}
+      """
+    return try JSONDecoder().decode(BlueMojiCollectionItem.ItemView.self, from: Data(json.utf8))
+  }
+
+  @Test func renditionPrecedenceAndMotionAccessors() throws {
+    let host = URL(string: "https://example.test")!
+    let png128 = Self.asset
+    let webp128 = EnrichTests.webpCID
+    let gif128 = TestFixtures.rawSHA256CID(for: Data("gif-128".utf8))
+    let apng128 = TestFixtures.rawSHA256CID(for: Data("apng-128".utf8))
+    let png512 = TestFixtures.rawSHA256CID(for: Data("png-512".utf8))
+    let webp512 = TestFixtures.rawSHA256CID(for: Data("webp-512".utf8))
+    let gif512 = TestFixtures.rawSHA256CID(for: Data("gif-512".utf8))
+    let apng512 = TestFixtures.rawSHA256CID(for: Data("apng-512".utf8))
+
+    // Full format set: WebP wins default inline/sticker, PNG wins static, GIF wins animated.
+    let allFormats = try #require(
+      BluemojiItem(
+        try Self.makeItemView(
+          png128: png128, webp128: webp128, gif128: gif128, apng128: apng128,
+          png512: png512, webp512: webp512, gif512: gif512, apng512: apng512),
+        host: host))
+    #expect(allFormats.isAnimated)
+    #expect(allFormats.inlineCID == webp128)
+    #expect(allFormats.verifiedItem.inlineCID == webp128)
+    #expect(allFormats.imageURL.path == "/img/\(Self.did)/\(webp128)")
+    #expect(allFormats.staticImageURL.path == "/img/\(Self.did)/\(png128)")
+    #expect(allFormats.animatedImageURL?.path == "/img/\(Self.did)/\(gif128)")
+    #expect(allFormats.stickerCID == webp512)
+    #expect(allFormats.stickerURL?.path == "/img/\(Self.did)/\(webp512)")
+    #expect(allFormats.staticStickerURL?.path == "/img/\(Self.did)/\(png512)")
+    #expect(allFormats.animatedStickerURL?.path == "/img/\(Self.did)/\(gif512)")
+
+    // Animated inline without WebP: GIF beats APNG and PNG; static prefers PNG.
+    let gifInline = try #require(
+      BluemojiItem(
+        try Self.makeItemView(
+          png128: png128, gif128: gif128, apng128: apng128,
+          png512: png512, gif512: gif512, apng512: apng512),
+        host: host))
+    #expect(gifInline.isAnimated)
+    #expect(gifInline.inlineCID == gif128)
+    #expect(gifInline.imageURL.path == "/img/\(Self.did)/\(gif128)")
+    #expect(gifInline.animatedImageURL?.path == "/img/\(Self.did)/\(gif128)")
+    #expect(gifInline.staticImageURL.path == "/img/\(Self.did)/\(png128)")
+    #expect(gifInline.stickerCID == gif512)
+    #expect(gifInline.stickerURL?.path == "/img/\(Self.did)/\(gif512)")
+    #expect(gifInline.staticStickerURL?.path == "/img/\(Self.did)/\(png512)")
+    #expect(gifInline.animatedStickerURL?.path == "/img/\(Self.did)/\(gif512)")
+
+    // APNG beats PNG when neither WebP nor GIF is present.
+    let apngOnly = try #require(
+      BluemojiItem(
+        try Self.makeItemView(png128: png128, apng128: apng128, png512: png512, apng512: apng512),
+        host: host))
+    #expect(apngOnly.isAnimated)
+    #expect(apngOnly.inlineCID == apng128)
+    #expect(apngOnly.imageURL.path == "/img/\(Self.did)/\(apng128)")
+    #expect(apngOnly.animatedImageURL?.path == "/img/\(Self.did)/\(apng128)")
+    #expect(apngOnly.staticImageURL.path == "/img/\(Self.did)/\(png128)")
+    #expect(apngOnly.stickerCID == apng512)
+    #expect(apngOnly.stickerURL?.path == "/img/\(Self.did)/\(apng512)")
+    #expect(apngOnly.staticStickerURL?.path == "/img/\(Self.did)/\(png512)")
+    #expect(apngOnly.animatedStickerURL?.path == "/img/\(Self.did)/\(apng512)")
+
+    // Static PNG + WebP inline only: not animated, WebP default, PNG static, nil sticker URLs.
+    let staticWebP = try #require(
+      BluemojiItem(try Self.makeItemView(png128: png128, webp128: webp128), host: host))
+    #expect(!staticWebP.isAnimated)
+    #expect(staticWebP.inlineCID == webp128)
+    #expect(staticWebP.verifiedItem.inlineCID == webp128)
+    #expect(staticWebP.imageURL.path == "/img/\(Self.did)/\(webp128)")
+    #expect(staticWebP.staticImageURL.path == "/img/\(Self.did)/\(png128)")
+    #expect(staticWebP.animatedImageURL == nil)
+    #expect(staticWebP.stickerURL == nil)
+    #expect(staticWebP.staticStickerURL == nil)
+    #expect(staticWebP.animatedStickerURL == nil)
+
+    // Static fallback when PNG is absent: falls back to WebP, then animated.
+    let webpOnly = try #require(
+      BluemojiItem(try Self.makeItemView(webp128: webp128, webp512: webp512), host: host))
+    #expect(!webpOnly.isAnimated)
+    #expect(webpOnly.staticImageURL.path == "/img/\(Self.did)/\(webp128)")
+    #expect(webpOnly.staticStickerURL?.path == "/img/\(Self.did)/\(webp512)")
+
+    // Animated sticker alone still marks isAnimated == true.
+    let animatedStickerOnly = try #require(
+      BluemojiItem(try Self.makeItemView(png128: png128, gif512: gif512), host: host))
+    #expect(animatedStickerOnly.isAnimated)
+    #expect(animatedStickerOnly.animatedImageURL == nil)
+    #expect(animatedStickerOnly.animatedStickerURL?.path == "/img/\(Self.did)/\(gif512)")
+    #expect(animatedStickerOnly.staticStickerURL?.path == "/img/\(Self.did)/\(gif512)")
+  }
+
+  @Test func imageDataPrefersStaticAndSharesWebPCache() async throws {
+    RenditionProtocol.reset()
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [RenditionProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://rendition.test")!),
+      session: session)
+
+    let item = try await client.item(did: Self.did, name: ":test1:")
+    let verified = try #require(await client.verify(did: Self.did, name: ":test1:"))
+    #expect(item.inlineCID == EnrichTests.webpCID)
+    #expect(verified.inlineCID == EnrichTests.webpCID)
+    #expect(item.imageURL.lastPathComponent == EnrichTests.webpCID)
+    #expect(item.staticImageURL.lastPathComponent == Self.asset)
+
+    // Default fetch downloads WebP and populates the asset cache shared with VerifiedItem.
+    let preferredInline = try await client.imageData(for: item, sticker: false)
+    #expect(preferredInline == EnrichTests.sampleWebPData)
+
+    let verifiedCID = try #require(verified.inlineCID)
+    let verifiedURL = try client.configuration.assetURL(did: verified.did, cid: verifiedCID)
+    let sharedCached = try await client.rasterData(
+      verifiedURL, expectedCID: verifiedCID, sticker: false)
+    #expect(sharedCached == EnrichTests.sampleWebPData)
+
+    // Reduce Motion fetch downloads and validates the static PNG rendition.
+    let staticInline = try await client.imageData(for: item, sticker: false, prefersStatic: true)
+    #expect(staticInline == EnrichTests.samplePNG())
+
+    // Sticker fetch respects prefersStatic as well.
+    let preferredSticker = try await client.imageData(for: item, sticker: true)
+    #expect(preferredSticker == EnrichTests.sampleWebPData)
+    let staticSticker = try await client.imageData(for: item, sticker: true, prefersStatic: true)
+    #expect(staticSticker == EnrichTests.samplePNG())
+
+    let imageFetches = RenditionProtocol.requestedPaths.withLock { paths in
+      paths.filter { $0.hasPrefix("/img/") }
+    }
+    #expect(
+      imageFetches == [
+        "/img/\(Self.did)/\(EnrichTests.webpCID)",
+        "/img/\(Self.did)/\(Self.asset)",
+      ])
+  }
+
+  @Test func itemValidatesHostAndCIDsOnInitAndCodableDecode() throws {
+    let validHost = URL(string: "https://example.test")!
+    let gif128 = TestFixtures.rawSHA256CID(for: Data("gif-128-codable".utf8))
+    let view = try Self.makeItemView(
+      png128: Self.asset, webp128: EnrichTests.webpCID,
+      gif128: gif128,
+      png512: Self.asset, webp512: EnrichTests.webpCID)
+
+    for badHost in [
+      URL(string: "http://moji.blue")!,
+      URL(string: "file:///etc/passwd")!,
+      URL(string: "https:///no-host")!,
+    ] {
+      #expect(BluemojiItem(view, host: badHost) == nil)
+    }
+
+    // Invalid CID path segments in secondary inline or sticker fields fail decoding or init?.
+    for badCID in ["../secret", "a/b", "a?x=1", "a#frag"] {
+      let badInlineItem = (try? Self.makeItemView(png128: badCID, webp128: EnrichTests.webpCID))
+        .flatMap { BluemojiItem($0, host: validHost) }
+      #expect(badInlineItem == nil)
+
+      let badStickerItem = (try? Self.makeItemView(png128: Self.asset, png512: badCID))
+        .flatMap { BluemojiItem($0, host: validHost) }
+      #expect(badStickerItem == nil)
+    }
+
+    let item = try #require(BluemojiItem(view, host: validHost))
+    #expect(item.imageURL != validHost)
+    #expect(item.staticImageURL != validHost)
+
+    // Codable round-trip preserves motion-aware accessors.
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .withoutEscapingSlashes
+    let encoded = try encoder.encode(item)
+    let restored = try JSONDecoder().decode(BluemojiItem.self, from: encoded)
+    #expect(restored == item)
+    #expect(restored.isAnimated == item.isAnimated)
+    #expect(restored.imageURL == item.imageURL)
+    #expect(restored.staticImageURL == item.staticImageURL)
+    #expect(restored.animatedImageURL == item.animatedImageURL)
+    #expect(restored.stickerURL == item.stickerURL)
+    #expect(restored.staticStickerURL == item.staticStickerURL)
+
+    // Legacy local drafts whose stored thumbnail was png_128 decode cleanly and prefer webp_128.
+    let encodedJSON = String(decoding: encoded, as: UTF8.self)
+    let legacyThumbnailJSON = encodedJSON.replacingOccurrences(
+      of: #""thumbnail":"\#(EnrichTests.webpCID)""#,
+      with: #""thumbnail":"\#(Self.asset)""#)
+    #expect(legacyThumbnailJSON != encodedJSON)
+    let legacyDraft = try JSONDecoder().decode(
+      BluemojiItem.self, from: Data(legacyThumbnailJSON.utf8))
+    #expect(legacyDraft.inlineCID == EnrichTests.webpCID)
+    #expect(legacyDraft.imageURL.path == "/img/\(Self.did)/\(EnrichTests.webpCID)")
+    #expect(legacyDraft.staticImageURL.path == "/img/\(Self.did)/\(Self.asset)")
+
+    // Corrupted drafts with invalid host or invalid CID path segments fail decoding.
+    for badHost in ["http://example.test", "file:///etc/passwd", "https:///no-host"] {
+      let mutated = encodedJSON.replacingOccurrences(of: "https://example.test", with: badHost)
+      #expect(mutated != encodedJSON)
+      #expect(throws: DecodingError.self) {
+        _ = try JSONDecoder().decode(BluemojiItem.self, from: Data(mutated.utf8))
+      }
+    }
+
+    let invalidCIDDraft = encodedJSON.replacingOccurrences(
+      of: #""png_128":"\#(Self.asset)""#,
+      with: #""png_128":"../escape""#)
+    #expect(invalidCIDDraft != encodedJSON)
+    #expect(throws: Error.self) {
+      _ = try JSONDecoder().decode(BluemojiItem.self, from: Data(invalidCIDDraft.utf8))
     }
   }
 }

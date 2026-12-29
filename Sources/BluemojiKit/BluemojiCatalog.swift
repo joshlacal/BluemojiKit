@@ -340,10 +340,19 @@ public struct BluemojiCatalog: Sendable {
   }
 
   /// Download a raster rendition for a local canvas or attachment.
-  public func imageData(for item: BluemojiItem, sticker: Bool = false) async throws -> Data {
+  public func imageData(
+    for item: BluemojiItem, sticker: Bool = false, prefersStatic: Bool = false
+  ) async throws -> Data {
     let baseHost = try configuration.validatedHost()
-    guard let expectedCID = sticker ? item.stickerCID : item.inlineCID,
-      let url = sticker ? item.stickerURL : item.imageURL,
+    let expectedCID =
+      sticker
+      ? (prefersStatic ? item.staticStickerCID : item.stickerCID)
+      : (prefersStatic ? item.staticInlineCID : item.inlineCID)
+    let url =
+      sticker
+      ? (prefersStatic ? item.staticStickerURL : item.stickerURL)
+      : (prefersStatic ? item.staticImageURL : item.imageURL)
+    guard let expectedCID, let url,
       BluemojiMediaValidation.isValidAssetURL(
         url, host: baseHost, did: item.did, expectedCID: expectedCID)
     else { throw BluemojiError.unavailable }
