@@ -55,6 +55,9 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
 public struct BluemojiCatalog: Sendable {
   static let maximumMetadataBytes = 2_000_000
   static let maximumVerificationBytes = 65_536
+  static let defaultRecordCacheLimit = 1024
+  static let defaultRecordLifetime: Duration = .seconds(30)
+  static let defaultFailureLifetime: Duration = .seconds(15)
 
   let configuration: BluemojiConfiguration
   let session: URLSession
@@ -84,9 +87,9 @@ public struct BluemojiCatalog: Sendable {
     let assets: BluemojiReadCache<URL, Data>
 
     init(
-      recordCacheLimit: Int = 128,
-      recordLifetime: Duration = .seconds(30),
-      failureLifetime: Duration = .seconds(15)
+      recordCacheLimit: Int = BluemojiCatalog.defaultRecordCacheLimit,
+      recordLifetime: Duration = BluemojiCatalog.defaultRecordLifetime,
+      failureLifetime: Duration = BluemojiCatalog.defaultFailureLifetime
     ) {
       self.records = BluemojiReadCache(
         limit: recordCacheLimit,
@@ -109,23 +112,25 @@ public struct BluemojiCatalog: Sendable {
   ) {
     self.init(
       configuration: configuration, session: session,
-      recordCacheLimit: 128, recordLifetime: .seconds(30), failureLifetime: .seconds(15))
+      recordCacheLimit: Self.defaultRecordCacheLimit,
+      recordLifetime: Self.defaultRecordLifetime,
+      failureLifetime: Self.defaultFailureLifetime)
   }
 
   init(
     configuration: BluemojiConfiguration = .default,
     session: URLSession = BluemojiTransport.defaultSession,
-    recordCacheLimit: Int = 128,
+    recordCacheLimit: Int = Self.defaultRecordCacheLimit,
     recordLifetime: Duration,
-    failureLifetime: Duration = .seconds(15)
+    failureLifetime: Duration = Self.defaultFailureLifetime
   ) {
     self.configuration = configuration
     self.session = session
     let usesSharedCaches =
       session === BluemojiTransport.defaultSession
-      && recordCacheLimit == 128
-      && recordLifetime == .seconds(30)
-      && failureLifetime == .seconds(15)
+      && recordCacheLimit == Self.defaultRecordCacheLimit
+      && recordLifetime == Self.defaultRecordLifetime
+      && failureLifetime == Self.defaultFailureLifetime
     self.caches =
       usesSharedCaches
       ? .shared
@@ -133,6 +138,10 @@ public struct BluemojiCatalog: Sendable {
         recordCacheLimit: recordCacheLimit,
         recordLifetime: recordLifetime,
         failureLifetime: failureLifetime)
+  }
+
+  func sharesCaches(with other: BluemojiCatalog) -> Bool {
+    caches.records === other.caches.records && caches.assets === other.caches.assets
   }
 
   /// An empty query browses the requested account, or weekly trending items.

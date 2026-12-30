@@ -50,7 +50,7 @@ public actor BluemojiRenderer {
 
   private let configuration: BluemojiConfiguration
   let session: URLSession
-  private let catalog: BluemojiCatalog
+  let catalog: BluemojiCatalog
   private let glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>
   private let makeGlyph: GlyphForge
 
@@ -60,14 +60,15 @@ public actor BluemojiRenderer {
   ) {
     self.init(
       configuration: configuration, session: session,
-      verificationLifetime: .seconds(30), failureLifetime: .seconds(15))
+      verificationLifetime: BluemojiCatalog.defaultRecordLifetime,
+      failureLifetime: BluemojiCatalog.defaultFailureLifetime)
   }
 
   init(
     configuration: BluemojiConfiguration = .default,
     session: URLSession,
     verificationLifetime: Duration,
-    failureLifetime: Duration = .seconds(15),
+    failureLifetime: Duration = BluemojiCatalog.defaultFailureLifetime,
     makeGlyph: @escaping GlyphForge = BluemojiRenderer.defaultMakeGlyph
   ) {
     self.configuration = configuration
@@ -75,7 +76,7 @@ public actor BluemojiRenderer {
     self.catalog = BluemojiCatalog(
       configuration: configuration,
       session: session,
-      recordCacheLimit: 1024,
+      recordCacheLimit: BluemojiCatalog.defaultRecordCacheLimit,
       recordLifetime: verificationLifetime,
       failureLifetime: failureLifetime)
     self.glyphCache = BluemojiReadCache(
