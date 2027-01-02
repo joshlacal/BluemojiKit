@@ -7,11 +7,7 @@ let package = Package(
   products: [.library(name: "BluemojiKit", targets: ["BluemojiKit"])],
   dependencies: [
     .package(url: "https://github.com/joshlacal/Petrel.git", from: "3.1.0"),
-    // Use the tested Petrel 3 overlay until its 0.2.0 release. Replace the
-    // revision with a version requirement before tagging BluemojiKit.
-    .package(
-      url: "https://github.com/joshlacal/PetrelBluemoji.git",
-      revision: "3f4b3127f8406ede1409c88b81d7675d1940a2de"),
+    .package(url: "https://github.com/joshlacal/PetrelBluemoji.git", from: "0.2.0"),
     .package(url: "https://github.com/joshlacal/AdaptiveGlyphKit.git", from: "0.1.0"),
   ],
   targets: [
