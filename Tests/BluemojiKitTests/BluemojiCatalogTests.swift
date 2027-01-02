@@ -367,7 +367,6 @@ private final class HoldChunkedDownloadProtocol: URLProtocol {
   }
 }
 
-<<<<<<< HEAD
 private final class RenditionProtocol: BaseStubURLProtocol {
   static let requestedPaths = Mutex<[String]>([])
 
@@ -447,7 +446,9 @@ private final class StatusReadProtocol: BaseStubURLProtocol {
       let code = Int(host.dropFirst(prefix.count).dropLast(suffix.count))
     else { return (500, Data(), nil) }
     return (code, Data(), nil)
-=======
+  }
+}
+
 private final class TrendingSlidingWindowURLProtocol: URLProtocol {
   private struct Box: @unchecked Sendable {
     let proto: TrendingSlidingWindowURLProtocol
@@ -578,7 +579,6 @@ private final class TrendingSlidingWindowURLProtocol: URLProtocol {
     client?.urlProtocol(
       self, didLoad: EnrichTests.getItemJSON(name: ":\(key):", recordKey: key, adult: false))
     client?.urlProtocolDidFinishLoading(self)
->>>>>>> pr-52
   }
 }
 

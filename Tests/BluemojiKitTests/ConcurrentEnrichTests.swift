@@ -431,11 +431,7 @@ struct ConcurrentEnrichTests {
     config.protocolClasses = [BatchCancelURLProtocol.self]
     let session = URLSession(configuration: config)
     defer {
-<<<<<<< HEAD
       BatchCancelURLProtocol.deliverHeld()
-=======
-      BatchCancelURLProtocol.deliverAllHeld()
->>>>>>> pr-52
       session.invalidateAndCancel()
       BatchCancelURLProtocol.reset()
     }
@@ -451,15 +447,10 @@ struct ConcurrentEnrichTests {
       await renderer.enrich(
         AttributedString(post1Text), text: post1Text, facets: post1Facets, allowAdult: false)
     }
-<<<<<<< HEAD
-    let started = try await Self.waitUntil {
-      BatchCancelURLProtocol.heldStarted.withLock { $0 } > 0
-=======
     defer { post1Task.cancel() }
 
     let started = try await Self.waitUntil {
-      BatchCancelURLProtocol.heldStarted.withLock { $0 } >= 4
->>>>>>> pr-52
+      BatchCancelURLProtocol.heldStarted.withLock { $0 } > 0
     }
     try #require(started)
 
@@ -467,11 +458,8 @@ struct ConcurrentEnrichTests {
       await renderer.enrich(
         AttributedString(post2Text), text: post2Text, facets: [post2Facet], allowAdult: false)
     }
-<<<<<<< HEAD
-=======
     defer { post2Task.cancel() }
 
->>>>>>> pr-52
     let coalesced = try await Self.waitUntil {
       await renderer.pendingVerificationWaiterCount(did: EnrichTests.did, name: ":b1:") >= 2
     }
@@ -492,7 +480,6 @@ struct ConcurrentEnrichTests {
     #expect(!requested.contains(":b6:"))
   }
 
-<<<<<<< HEAD
   @Test("cancelling saturated enrich with limit one preserves coalesced shared read")
   func cancellingSaturatedEnrichPreservesCoalescedReadWithLimitOne() async throws {
     BatchCancelURLProtocol.reset()
@@ -858,7 +845,11 @@ private final class SharedLimiterURLProtocol: URLProtocol {
     client?.urlProtocol(
       self, didLoad: EnrichTests.getItemJSON(name: name, recordKey: key, adult: false))
     client?.urlProtocolDidFinishLoading(self)
-=======
+  }
+}
+
+@Suite("Sliding window concurrency")
+struct SlidingWindowConcurrencyTests {
   @Test("stalled lookup in 6-item enrich does not block items 5 and 6 on remaining slots")
   func slidingWindowEnrichContinuesPastStalledLookup() async throws {
     SlidingWindowURLProtocol.reset(heldName: ":w1:")
@@ -999,6 +990,5 @@ private final class SharedLimiterURLProtocol: URLProtocol {
     #expect(snapshot.maxInFlight == 4)
     #expect(snapshot.getItemRequests.count == 4)
     #expect(Set(snapshot.getItemRequests) == Set([":m1:", ":m2:", ":m3:", ":m4:"]))
->>>>>>> pr-52
   }
 }

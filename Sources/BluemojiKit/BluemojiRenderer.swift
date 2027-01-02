@@ -129,18 +129,17 @@ public actor BluemojiRenderer {
     let charEnd: Int
   }
 
-<<<<<<< HEAD
   private enum KeyResolution: Sendable {
     case rendered(VerifiedItem, NSAdaptiveImageGlyph)
     case gated(VerifiedItem, BluemojiGatingReason)
     case notFound
     case transientFailure
-=======
+  }
+
   private enum CachedResolution {
     case hit(NSAdaptiveImageGlyph)
     case terminalMiss
     case needsFetch
->>>>>>> pr-52
   }
 
   private struct Replacement {
@@ -225,7 +224,6 @@ public actor BluemojiRenderer {
     let validated = Self.validatedClaims(claims, in: text, facets: facets)
     guard !validated.isEmpty else { return (base, true) }
 
-    let policy = BluemojiLabelPolicy.default(allowAdult: allowAdult)
     var replacements: [Replacement] = []
     var isComplete = true
     for claim in validated {
@@ -239,15 +237,7 @@ public actor BluemojiRenderer {
         }
       case .terminalMiss:
         continue
-<<<<<<< HEAD
-      }
-      guard case .success(let item) = itemResult else { continue }
-      if case .gate = policy.evaluate(item) { continue }  // gate → keep :alias:
-      guard let key = Self.glyphKey(for: item) else { continue }
-      guard let glyphResult = glyphCache.cachedResult(for: key) else {
-=======
       case .needsFetch:
->>>>>>> pr-52
         isComplete = false
       }
     }
@@ -365,7 +355,6 @@ public actor BluemojiRenderer {
       uniqueKeys.append(claim.key)
     }
 
-<<<<<<< HEAD
     // Resolve warm cache hits immediately without consuming limiter permits.
     var resolved: [ItemKey: KeyResolution] = [:]
     var uncachedKeys: [ItemKey] = []
@@ -403,87 +392,43 @@ public actor BluemojiRenderer {
     }
 
     let batchSize = max(1, configuration.maximumConcurrentOperations)
-    for start in stride(from: 0, to: uncachedKeys.count, by: batchSize) {
-      guard !Task.isCancelled else {
-        return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
-      }
-      let batch = uncachedKeys[start..<min(start + batchSize, uncachedKeys.count)]
-      let batchResults = await withTaskGroup(of: (ItemKey, KeyResolution).self) { group in
-        for key in batch {
-          group.addTask {
-            guard !Task.isCancelled else { return (key, .transientFailure) }
-            let item: VerifiedItem
-            switch await verifyOutcome(key, catalog: catalog) {
-            case .success(let verified):
-              item = verified
-            case .failure(.notFound):
-              return (key, .notFound)
-            case .failure:
-              return (key, .transientFailure)
-            }
-            switch policy.evaluate(item) {
-            case .gate(let reason):
-              return (key, .gated(item, reason))
-            case .allow:
-              guard item.inlineCID != nil else { return (key, .notFound) }
-              guard !Task.isCancelled,
-                let glyph = await glyph(
-                  for: item,
-                  glyphCache: glyphCache,
-                  configuration: configuration,
-                  catalog: catalog,
-                  operationLimiter: operationLimiter,
-                  forgeQueue: forgeQueue,
-                  makeGlyph: makeGlyph)
-              else {
-                return (key, .transientFailure)
-              }
-              return (key, .rendered(item, glyph))
-            }
+    if !uncachedKeys.isEmpty {
+      let fetched = await BoundedConcurrency.map(uncachedKeys, maxConcurrency: batchSize) {
+        key -> (ItemKey, KeyResolution) in
+        guard !Task.isCancelled else { return (key, .transientFailure) }
+        let item: VerifiedItem
+        switch await verifyOutcome(key, catalog: catalog) {
+        case .success(let verified):
+          item = verified
+        case .failure(.notFound):
+          return (key, .notFound)
+        case .failure:
+          return (key, .transientFailure)
+        }
+        switch policy.evaluate(item) {
+        case .gate(let reason):
+          return (key, .gated(item, reason))
+        case .allow:
+          guard item.inlineCID != nil else { return (key, .notFound) }
+          guard !Task.isCancelled,
+            let glyph = await glyph(
+              for: item,
+              glyphCache: glyphCache,
+              configuration: configuration,
+              catalog: catalog,
+              operationLimiter: operationLimiter,
+              forgeQueue: forgeQueue,
+              makeGlyph: makeGlyph)
+          else {
+            return (key, .transientFailure)
           }
+          return (key, .rendered(item, glyph))
         }
-        var results: [(ItemKey, KeyResolution)] = []
-        for await result in group {
-          results.append(result)
-        }
-        return results
       }
-      for (key, resolution) in batchResults {
+      for (key, resolution) in fetched {
         resolved[key] = resolution
-=======
-    var resolved: [ItemKey: NSAdaptiveImageGlyph] = [:]
-    var pendingKeys: [ItemKey] = []
-    for key in uniqueKeys {
-      switch cachedResolution(
-        for: key, allowAdult: allowAdult, catalog: catalog, glyphCache: glyphCache)
-      {
-      case .hit(let glyph):
-        resolved[key] = glyph
-      case .terminalMiss:
-        continue
-      case .needsFetch:
-        pendingKeys.append(key)
       }
     }
-
-    if !pendingKeys.isEmpty {
-      let fetched = await BoundedConcurrency.map(pendingKeys, maxConcurrency: enrichBatchSize) {
-        key -> (ItemKey, NSAdaptiveImageGlyph?) in
-        guard !Task.isCancelled,
-          let item = await verify(key, catalog: catalog),
-          !item.adultOnly || allowAdult,
-          !Task.isCancelled,
-          let glyph = await glyph(
-            for: item, glyphCache: glyphCache, configuration: configuration, catalog: catalog,
-            makeGlyph: makeGlyph)
-        else { return (key, nil) }
-        return (key, glyph)
-      }
-      for (key, glyph) in fetched {
-        if let glyph {
-          resolved[key] = glyph
-        }
->>>>>>> pr-52
       }
     }
 
@@ -544,44 +489,6 @@ public actor BluemojiRenderer {
         }
       }
     }
-<<<<<<< HEAD
-
-    // Skip keys that are already warm in both caches so prefetch never waits
-    // on limiter permits for cached work.
-    var uncachedKeys: [ItemKey] = []
-    for key in keys {
-      if let itemResult = catalog.cachedVerifiedItemResult(
-        did: key.did, name: key.name, record: key.record)
-      {
-        guard case .success(let item) = itemResult else { continue }
-        if item.adultOnly && !allowAdult { continue }
-        guard let glyphKey = glyphKey(for: item) else { continue }
-        if glyphCache.cachedResult(for: glyphKey) != nil { continue }
-      }
-      uncachedKeys.append(key)
-    }
-    guard !uncachedKeys.isEmpty else { return }
-
-    let batchSize = max(1, configuration.maximumConcurrentOperations)
-    for start in stride(from: 0, to: uncachedKeys.count, by: batchSize) {
-      if Task.isCancelled { return }
-      let batch = uncachedKeys[start..<min(start + batchSize, uncachedKeys.count)]
-      await withTaskGroup(of: Void.self) { group in
-        for key in batch {
-          group.addTask {
-            guard !Task.isCancelled else { return }
-            await prefetchItem(
-              key,
-              allowAdult: allowAdult,
-              glyphCache: glyphCache,
-              configuration: configuration,
-              catalog: catalog,
-              operationLimiter: operationLimiter,
-              forgeQueue: forgeQueue,
-              makeGlyph: makeGlyph)
-          }
-        }
-=======
     guard !Task.isCancelled else { return }
     let pendingKeys = keys.filter { key in
       switch cachedResolution(
@@ -591,18 +498,20 @@ public actor BluemojiRenderer {
         return false
       case .needsFetch:
         return true
->>>>>>> pr-52
       }
     }
     guard !pendingKeys.isEmpty else { return }
 
-    await BoundedConcurrency.forEach(pendingKeys, maxConcurrency: enrichBatchSize) { key in
+    let batchSize = max(1, configuration.maximumConcurrentOperations)
+    await BoundedConcurrency.forEach(pendingKeys, maxConcurrency: batchSize) { key in
       await prefetchItem(
         key,
         allowAdult: allowAdult,
         glyphCache: glyphCache,
         configuration: configuration,
         catalog: catalog,
+        operationLimiter: operationLimiter,
+        forgeQueue: forgeQueue,
         makeGlyph: makeGlyph)
     }
   }
@@ -712,7 +621,6 @@ public actor BluemojiRenderer {
       animated128CID: parsed?.animated128?.string)
   }
 
-<<<<<<< HEAD
   /// Decode a `getItem` response body into a ``VerifiedItem``. Returns `nil` if the
   /// body is unusable, has malformed moderation fields, or lacks a concrete `did` (unverifiable).
   static func decodeItem(_ data: Data, record: ComAtprotoRepoStrongRef? = nil) -> VerifiedItem? {
@@ -721,21 +629,16 @@ public actor BluemojiRenderer {
     return decodeItem(output, record: record)
   }
 
-=======
->>>>>>> pr-52
   nonisolated func pendingVerificationWaiterCount(
     did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
   ) async -> Int {
     await catalog.pendingVerificationWaiterCount(did: did, name: name, record: record)
   }
 
-<<<<<<< HEAD
   nonisolated func pendingOperationWaiterCount() -> Int {
     operationLimiter.pendingWaiterCount
   }
 
-=======
->>>>>>> pr-52
   // MARK: Glyph
 
   nonisolated func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
