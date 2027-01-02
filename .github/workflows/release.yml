@@ -13,9 +13,6 @@ name: Release
 permissions:
   contents: read
 
-env:
-  PETREL_LOCAL_INTEGRATION: '0'
-
 jobs:
   validate-tag:
     name: Validate tag
