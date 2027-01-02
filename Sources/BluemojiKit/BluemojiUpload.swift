@@ -124,11 +124,23 @@ extension BluemojiCatalog {
       || lower.contains("conflict")
   }
 
+  private static func sendBlob(
+    _ data: Data,
+    using uploadBlob: @Sendable (Data) async throws -> Blob
+  ) async throws -> Blob {
+    try Task.checkCancellation()
+    let blob = try await uploadBlob(data)
+    guard blob.ref != nil, blob.mimeType == "image/png", blob.size == data.count else {
+      throw BluemojiError.uploadFailed
+    }
+    return blob
+  }
+
   func publish(
     did: String, name: String, alt: String, imageData: Data, sticker: Bool,
     adultOnly: Bool = false,
     allowStaticFrameFallback: Bool = false,
-    uploadBlob: (Data) async throws -> Blob,
+    uploadBlob: @Sendable (Data) async throws -> Blob,
     createRecord: (ComAtprotoRepoCreateRecord.Input) async throws ->
       ComAtprotoRepoCreateRecord.Output
   ) async throws -> BluemojiItem {
@@ -148,18 +160,40 @@ extension BluemojiCatalog {
       imageData: imageData,
       sticker: sticker,
       allowStaticFrameFallback: allowStaticFrameFallback)
-    func send(_ data: Data) async throws -> Blob {
-      try Task.checkCancellation()
-      let blob = try await uploadBlob(data)
-      guard blob.ref != nil, blob.mimeType == "image/png", blob.size == data.count else {
-        throw BluemojiError.uploadFailed
-      }
-      return blob
-    }
 
-    let inline = BlueMojiCollectionItem.Formats_v1(png_128: try await send(small))
-    var full: BlueMojiCollectionItem.StickerFormats_v0?
-    if let large { full = .init(png_512: try await send(large)) }
+    let inline: BlueMojiCollectionItem.Formats_v1
+    let full: BlueMojiCollectionItem.StickerFormats_v0?
+    if let large {
+      let (inlineBlob, stickerBlob) = try await withoutActuallyEscaping(uploadBlob) {
+        uploadBlob in
+        enum UploadedRendition: Sendable {
+          case inline(Blob)
+          case sticker(Blob)
+        }
+        return try await withThrowingTaskGroup(of: UploadedRendition.self) { group in
+          group.addTask { .inline(try await Self.sendBlob(small, using: uploadBlob)) }
+          group.addTask { .sticker(try await Self.sendBlob(large, using: uploadBlob)) }
+          var inlineBlob: Blob?
+          var stickerBlob: Blob?
+          for try await rendition in group {
+            switch rendition {
+            case .inline(let blob):
+              inlineBlob = blob
+            case .sticker(let blob):
+              stickerBlob = blob
+            }
+          }
+          guard let inlineBlob, let stickerBlob else { throw BluemojiError.uploadFailed }
+          return (inlineBlob, stickerBlob)
+        }
+      }
+      inline = BlueMojiCollectionItem.Formats_v1(png_128: inlineBlob)
+      full = .init(png_512: stickerBlob)
+    } else {
+      inline = BlueMojiCollectionItem.Formats_v1(
+        png_128: try await Self.sendBlob(small, using: uploadBlob))
+      full = nil
+    }
     let record = BlueMojiCollectionItem(
       name: ":\(alias):", alt: description, createdAt: ATProtocolDate(date: Date()),
       formats: .blueMojiCollectionItemFormatsV1(inline),

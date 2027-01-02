@@ -718,13 +718,37 @@ struct BluemojiCatalogTests {
       TestFixtures.makePNG(width: width, height: height, colorSpace: colorSpace, opaque: opaque))
   }
 
+  private actor UploadRecorder {
+    private(set) var payloads: [Data] = []
+    private(set) var widths: [Int] = []
+
+    @discardableResult
+    func record(_ data: Data, width: Int? = nil) -> Int {
+      payloads.append(data)
+      if let width {
+        widths.append(width)
+      }
+      return payloads.count
+    }
+
+    func payload(width targetWidth: Int) throws -> Data? {
+      for data in payloads {
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        if image.width == targetWidth {
+          return data
+        }
+      }
+      return nil
+    }
+  }
+
   @Test(arguments: [true, false], [false, true])
   func upload(sticker: Bool, adultOnly: Bool) async throws {
     let largeSource = try Self.makePNG(
       width: 640, height: 640, colorSpace: try #require(CGColorSpace(name: CGColorSpace.sRGB)),
       opaque: false)
-    var sizes: [Int] = []
-    var sent = [Data]()
+    let recorder = UploadRecorder()
     let client = catalog(host: "upload.test")
     let item = try await client.publish(
       did: Self.did, name: " :TEST1: ", alt: " Blue dot ", imageData: largeSource,
@@ -732,8 +756,7 @@ struct BluemojiCatalogTests {
       uploadBlob: { data in
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
-        sizes.append(image.width)
-        sent.append(data)
+        await recorder.record(data, width: image.width)
         let cid =
           image.width == 128
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
@@ -754,7 +777,7 @@ struct BluemojiCatalogTests {
         return try .init(
           uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    #expect(sizes == (sticker ? [128, 512] : [128]))
+    #expect(await recorder.widths.sorted() == (sticker ? [128, 512] : [128]))
     #expect((item.stickerEmbed != nil) == sticker)
     #expect(item.adultOnly == adultOnly)
     #expect(item.uri == Self.uri)
@@ -764,30 +787,31 @@ struct BluemojiCatalogTests {
     #expect(BluemojiFacet.claims(in: [facet], allowAdult: false).isEmpty == adultOnly)
     #expect(BluemojiFacet.claims(in: [facet], allowAdult: true).count == 1)
     let inline = try await client.imageData(for: item)
-    #expect(inline == sent.first)
+    #expect(inline == (try #require(try await recorder.payload(width: 128))))
     if sticker {
       let large = try await client.imageData(for: item, sticker: true)
-      #expect(large == sent.last)
+      #expect(large == (try #require(try await recorder.payload(width: 512))))
     }
   }
 
   @Test func preservesSmallArtwork() async throws {
     let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let smallIcon = try Self.makePNG(width: 48, height: 32, colorSpace: srgb, opaque: false)
-    var sent = [Data]()
+    let recorder = UploadRecorder()
     let client = catalog(host: "small.test")
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Small icon", imageData: smallIcon, sticker: true,
       uploadBlob: { data in
-        sent.append(data)
+        let count = await recorder.record(data)
         let cid =
-          sent.count == 1
+          count == 1
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
+    let sent = await recorder.payloads
     try #require(sent.count == 2)
     for data in sent {
       let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
@@ -797,60 +821,60 @@ struct BluemojiCatalogTests {
     }
 
     // A 128×128 source stays 128×128 for stickers instead of upscaling to 512×512.
-    var stickerSizes = [Int]()
+    let stickerRecorder = UploadRecorder()
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Blue dot", imageData: EnrichTests.samplePNG(),
       sticker: true,
       uploadBlob: { data in
         let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
-        stickerSizes.append(image.width)
+        let count = await stickerRecorder.record(data, width: image.width)
         let cid =
-          stickerSizes.count == 1
+          count == 1
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    #expect(stickerSizes == [128, 128])
+    #expect(await stickerRecorder.widths == [128, 128])
   }
 
   @Test func stripsUnusedAlphaFromOpaqueImages() async throws {
     let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let opaqueRGBA = try Self.makePNG(width: 64, height: 64, colorSpace: srgb, opaque: true)
-    var sentOpaque: Data?
+    let opaqueRecorder = UploadRecorder()
     let client = catalog(host: "opaque.test")
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Opaque square", imageData: opaqueRGBA, sticker: false,
       uploadBlob: { data in
-        sentOpaque = data
+        await opaqueRecorder.record(data)
         return Blob(
           ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    let opaqueData = try #require(sentOpaque)
+    let opaqueData = try #require(await opaqueRecorder.payloads.first)
     let opaqueSource = try #require(CGImageSourceCreateWithData(opaqueData as CFData, nil))
     let opaqueProps = CGImageSourceCopyPropertiesAtIndex(opaqueSource, 0, nil) as? [CFString: Any]
     let opaqueImage = try #require(CGImageSourceCreateImageAtIndex(opaqueSource, 0, nil))
     #expect((opaqueProps?[kCGImagePropertyHasAlpha] as? Bool) != true)
     #expect([CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(opaqueImage.alphaInfo))
 
-    var sentTransparent: Data?
+    let transparentRecorder = UploadRecorder()
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Transparent circle", imageData: EnrichTests.samplePNG(),
       sticker: false,
       uploadBlob: { data in
-        sentTransparent = data
+        await transparentRecorder.record(data)
         return Blob(
           ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    let transparentData = try #require(sentTransparent)
+    let transparentData = try #require(await transparentRecorder.payloads.first)
     let transparentSource = try #require(
       CGImageSourceCreateWithData(transparentData as CFData, nil))
     let transparentProps =
@@ -861,19 +885,19 @@ struct BluemojiCatalogTests {
   @Test func preservesDisplayP3ColorSpace() async throws {
     let displayP3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
     let p3Data = try Self.makePNG(width: 64, height: 64, colorSpace: displayP3, opaque: true)
-    var sentP3: Data?
+    let p3Recorder = UploadRecorder()
     let client = catalog(host: "p3.test")
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Wide gamut", imageData: p3Data, sticker: false,
       uploadBlob: { data in
-        sentP3 = data
+        await p3Recorder.record(data)
         return Blob(
           ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    let encodedP3 = try #require(sentP3)
+    let encodedP3 = try #require(await p3Recorder.payloads.first)
     let p3Source = try #require(CGImageSourceCreateWithData(encodedP3 as CFData, nil))
     let p3Image = try #require(CGImageSourceCreateImageAtIndex(p3Source, 0, nil))
     #expect(p3Image.colorSpace?.model == .rgb)
@@ -881,18 +905,18 @@ struct BluemojiCatalogTests {
 
     let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
     let srgbData = try Self.makePNG(width: 64, height: 64, colorSpace: srgb, opaque: true)
-    var sentSRGB: Data?
+    let srgbRecorder = UploadRecorder()
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Standard gamut", imageData: srgbData, sticker: false,
       uploadBlob: { data in
-        sentSRGB = data
+        await srgbRecorder.record(data)
         return Blob(
           ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
-    let encodedSRGB = try #require(sentSRGB)
+    let encodedSRGB = try #require(await srgbRecorder.payloads.first)
     let srgbSource = try #require(CGImageSourceCreateWithData(encodedSRGB as CFData, nil))
     let srgbImage = try #require(CGImageSourceCreateImageAtIndex(srgbSource, 0, nil))
     #expect(srgbImage.colorSpace?.isWideGamutRGB != true)
@@ -1349,32 +1373,433 @@ struct BluemojiCatalogTests {
     try #require(CGImageDestinationFinalize(encoder))
     #expect(raw.length > 512_000)
 
-    var sent = [Data]()
+    let recorder = UploadRecorder()
     let client = catalog(host: "photo.test")
     let item = try await client.publish(
       did: Self.did, name: "test1", alt: "Photo", imageData: raw as Data, sticker: true,
       uploadBlob: { data in
-        sent.append(data)
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        await recorder.record(data, width: image.width)
         let cid =
-          sent.count == 1
+          image.width <= 128
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
+    let sent = await recorder.payloads
     try #require(sent.count == 2)
     #expect(item.stickerEmbed != nil)
-    #expect(sent[0].count <= 128_000)
-    #expect(sent[1].count <= 512_000)
-    let source = try #require(CGImageSourceCreateWithData(sent[1] as CFData, nil))
-    let sticker = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    let decoded = try sent.map { data -> (data: Data, image: CGImage) in
+      let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+      let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      return (data, image)
+    }
+    let ordered = decoded.sorted { $0.image.width < $1.image.width }
+    let inline = ordered[0]
+    let stickerPayload = ordered[1]
+    #expect(inline.data.count <= 128_000)
+    #expect(inline.image.width <= 128)
+    #expect(stickerPayload.data.count <= 512_000)
+    let sticker = stickerPayload.image
     #expect((352..<512).contains(sticker.width))
     #expect(sticker.height * 8 == sticker.width * 7)
     canvas.clear(CGRect(x: 0, y: 0, width: 512, height: 448))
     canvas.draw(sticker, in: CGRect(x: 0, y: 0, width: 512, height: 448))
     #expect(pixels[3] == 0)
     #expect(pixels[256 * 4 + 3] == 255)
+  }
+
+  @Test func stickerUploadsRunConcurrently() async throws {
+    struct WaitTimeoutError: Error {}
+
+    actor Rendezvous {
+      private var arrived = 0
+      private var inFlight = 0
+      private var maxInFlight = 0
+      private var rendezvousComplete = false
+      private var rendezvousTimedOut = false
+      private var rendezvousWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+      private var rendezvousTimeoutTask: Task<Void, Never>?
+
+      private var stickerCompleted = false
+      private var stickerWaitTimedOut = false
+      private var stickerWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+      private var stickerTimeoutTask: Task<Void, Never>?
+
+      private func suspendAtRendezvous(waiterID: UUID, timeout: Duration) async throws {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          if rendezvousComplete {
+            continuation.resume()
+          } else if rendezvousTimedOut {
+            continuation.resume(throwing: WaitTimeoutError())
+          } else if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+          } else {
+            rendezvousWaiters[waiterID] = continuation
+            if rendezvousTimeoutTask == nil {
+              rendezvousTimeoutTask = Task {
+                do {
+                  try await Task.sleep(for: timeout)
+                } catch {
+                  return
+                }
+                self.expireRendezvous()
+              }
+            }
+          }
+        }
+      }
+
+      func arrive(timeout: Duration) async throws {
+        arrived += 1
+        inFlight += 1
+        maxInFlight = max(maxInFlight, inFlight)
+        if arrived >= 2 {
+          rendezvousComplete = true
+          rendezvousTimeoutTask?.cancel()
+          rendezvousTimeoutTask = nil
+          resumeRendezvousWaiters(with: .success(()))
+          return
+        }
+        if rendezvousTimedOut {
+          throw WaitTimeoutError()
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+          try await self.suspendAtRendezvous(waiterID: waiterID, timeout: timeout)
+        } onCancel: {
+          Task { await self.cancelRendezvousWaiter(waiterID) }
+        }
+      }
+
+      private func expireRendezvous() {
+        guard !rendezvousComplete else { return }
+        rendezvousTimedOut = true
+        rendezvousTimeoutTask = nil
+        resumeRendezvousWaiters(with: .failure(WaitTimeoutError()))
+      }
+
+      private func cancelRendezvousWaiter(_ id: UUID) {
+        if let waiter = rendezvousWaiters.removeValue(forKey: id) {
+          waiter.resume(throwing: CancellationError())
+        }
+        if rendezvousWaiters.isEmpty {
+          rendezvousTimeoutTask?.cancel()
+          rendezvousTimeoutTask = nil
+        }
+      }
+
+      private func resumeRendezvousWaiters(with result: Result<Void, Error>) {
+        let pending = Array(rendezvousWaiters.values)
+        rendezvousWaiters.removeAll()
+        for waiter in pending {
+          waiter.resume(with: result)
+        }
+      }
+
+      func leave() {
+        inFlight -= 1
+      }
+
+      private func suspendForStickerCompletion(waiterID: UUID, timeout: Duration) async throws {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          if stickerCompleted {
+            continuation.resume()
+          } else if stickerWaitTimedOut {
+            continuation.resume(throwing: WaitTimeoutError())
+          } else if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+          } else {
+            stickerWaiters[waiterID] = continuation
+            if stickerTimeoutTask == nil {
+              stickerTimeoutTask = Task {
+                do {
+                  try await Task.sleep(for: timeout)
+                } catch {
+                  return
+                }
+                self.expireStickerWait()
+              }
+            }
+          }
+        }
+      }
+
+      func waitForStickerCompletion(timeout: Duration) async throws {
+        if stickerCompleted { return }
+        if stickerWaitTimedOut { throw WaitTimeoutError() }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+          try await self.suspendForStickerCompletion(waiterID: waiterID, timeout: timeout)
+        } onCancel: {
+          Task { await self.cancelStickerWaiter(waiterID) }
+        }
+      }
+
+      func markStickerCompleted() {
+        stickerCompleted = true
+        stickerTimeoutTask?.cancel()
+        stickerTimeoutTask = nil
+        resumeStickerWaiters(with: .success(()))
+      }
+
+      private func expireStickerWait() {
+        guard !stickerCompleted else { return }
+        stickerWaitTimedOut = true
+        stickerTimeoutTask = nil
+        resumeStickerWaiters(with: .failure(WaitTimeoutError()))
+      }
+
+      private func cancelStickerWaiter(_ id: UUID) {
+        if let waiter = stickerWaiters.removeValue(forKey: id) {
+          waiter.resume(throwing: CancellationError())
+        }
+        if stickerWaiters.isEmpty {
+          stickerTimeoutTask?.cancel()
+          stickerTimeoutTask = nil
+        }
+      }
+
+      private func resumeStickerWaiters(with result: Result<Void, Error>) {
+        let pending = Array(stickerWaiters.values)
+        stickerWaiters.removeAll()
+        for waiter in pending {
+          waiter.resume(with: result)
+        }
+      }
+
+      func peakInFlight() -> Int {
+        maxInFlight
+      }
+    }
+
+    let largeSource = try Self.makePNG(
+      width: 640, height: 640, colorSpace: try #require(CGColorSpace(name: CGColorSpace.sRGB)),
+      opaque: false)
+    let inlineCID = Self.asset
+    let stickerCID = "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+    try #require(inlineCID != stickerCID)
+    let rendezvous = Rendezvous()
+    let client = catalog(host: "concurrent.test")
+    let item = try await client.publish(
+      did: Self.did, name: "test1", alt: "Concurrent sticker", imageData: largeSource,
+      sticker: true,
+      uploadBlob: { data in
+        try await rendezvous.arrive(timeout: .seconds(5))
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        await rendezvous.leave()
+        if image.width == 128 {
+          try await rendezvous.waitForStickerCompletion(timeout: .seconds(5))
+          return Blob(
+            ref: try ATProtoLink(cidString: inlineCID), mimeType: "image/png", size: data.count)
+        }
+        let blob = Blob(
+          ref: try ATProtoLink(cidString: stickerCID), mimeType: "image/png", size: data.count)
+        defer {
+          Task { await rendezvous.markStickerCompleted() }
+        }
+        return blob
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    #expect(await rendezvous.peakInFlight() == 2)
+    #expect(item.inlineCID == inlineCID)
+    #expect(item.stickerCID == stickerCID)
+    #expect(item.stickerEmbed != nil)
+    #expect(item.uri == Self.uri)
+  }
+
+  @Test func stickerUploadFailureCancelsSiblingAndSkipsCreateRecord() async throws {
+    struct WaitTimeoutError: Error {}
+
+    actor FailureGate {
+      private var arrived = 0
+      private var firstWaiting = false
+      private var firstWaitingTimedOut = false
+      private var firstWaitingWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+      private var firstWaitingTimeoutTask: Task<Void, Never>?
+
+      private var siblingCancelled = false
+      private var cancelTimedOut = false
+      private var cancelWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+      private var cancelTimeoutTask: Task<Void, Never>?
+
+      private var createRecordCalled = false
+
+      func nextRole() -> Int {
+        arrived += 1
+        return arrived
+      }
+
+      private func suspendUntilCancelled(waiterID: UUID, timeout: Duration) async throws {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          firstWaiting = true
+          firstWaitingTimeoutTask?.cancel()
+          firstWaitingTimeoutTask = nil
+          resumeFirstWaitingWaiters(with: .success(()))
+
+          if cancelTimedOut {
+            continuation.resume(throwing: WaitTimeoutError())
+          } else if Task.isCancelled || siblingCancelled {
+            siblingCancelled = true
+            continuation.resume(throwing: CancellationError())
+          } else {
+            cancelWaiters[waiterID] = continuation
+            if cancelTimeoutTask == nil {
+              cancelTimeoutTask = Task {
+                do {
+                  try await Task.sleep(for: timeout)
+                } catch {
+                  return
+                }
+                self.expireCancelWait()
+              }
+            }
+          }
+        }
+      }
+
+      func waitUntilCancelled(timeout: Duration) async throws {
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+          try await self.suspendUntilCancelled(waiterID: waiterID, timeout: timeout)
+        } onCancel: {
+          Task { await self.markCancelled() }
+        }
+      }
+
+      private func suspendForFirstToBlock(waiterID: UUID, timeout: Duration) async throws {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          if firstWaiting {
+            continuation.resume()
+          } else if firstWaitingTimedOut {
+            continuation.resume(throwing: WaitTimeoutError())
+          } else if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+          } else {
+            firstWaitingWaiters[waiterID] = continuation
+            if firstWaitingTimeoutTask == nil {
+              firstWaitingTimeoutTask = Task {
+                do {
+                  try await Task.sleep(for: timeout)
+                } catch {
+                  return
+                }
+                self.expireFirstWaiting()
+              }
+            }
+          }
+        }
+      }
+
+      func waitForFirstToBlock(timeout: Duration) async throws {
+        if firstWaiting { return }
+        if firstWaitingTimedOut { throw WaitTimeoutError() }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+          try await self.suspendForFirstToBlock(waiterID: waiterID, timeout: timeout)
+        } onCancel: {
+          Task { await self.cancelFirstWaitingWaiter(waiterID) }
+        }
+      }
+
+      private func markCancelled() {
+        guard !cancelTimedOut else { return }
+        siblingCancelled = true
+        cancelTimeoutTask?.cancel()
+        cancelTimeoutTask = nil
+        resumeCancelWaiters(with: .failure(CancellationError()))
+      }
+
+      private func expireCancelWait() {
+        guard !siblingCancelled else { return }
+        cancelTimedOut = true
+        cancelTimeoutTask = nil
+        resumeCancelWaiters(with: .failure(WaitTimeoutError()))
+      }
+
+      private func expireFirstWaiting() {
+        guard !firstWaiting else { return }
+        firstWaitingTimedOut = true
+        firstWaitingTimeoutTask = nil
+        resumeFirstWaitingWaiters(with: .failure(WaitTimeoutError()))
+      }
+
+      private func cancelFirstWaitingWaiter(_ id: UUID) {
+        if let waiter = firstWaitingWaiters.removeValue(forKey: id) {
+          waiter.resume(throwing: CancellationError())
+        }
+        if firstWaitingWaiters.isEmpty {
+          firstWaitingTimeoutTask?.cancel()
+          firstWaitingTimeoutTask = nil
+        }
+      }
+
+      private func resumeFirstWaitingWaiters(with result: Result<Void, Error>) {
+        let pending = Array(firstWaitingWaiters.values)
+        firstWaitingWaiters.removeAll()
+        for waiter in pending {
+          waiter.resume(with: result)
+        }
+      }
+
+      private func resumeCancelWaiters(with result: Result<Void, Error>) {
+        let pending = Array(cancelWaiters.values)
+        cancelWaiters.removeAll()
+        for waiter in pending {
+          waiter.resume(with: result)
+        }
+      }
+
+      func recordCreateRecordCall() {
+        createRecordCalled = true
+      }
+
+      func wasSiblingCancelled() -> Bool {
+        siblingCancelled
+      }
+
+      func wasCreateRecordCalled() -> Bool {
+        createRecordCalled
+      }
+    }
+
+    let largeSource = try Self.makePNG(
+      width: 640, height: 640, colorSpace: try #require(CGColorSpace(name: CGColorSpace.sRGB)),
+      opaque: false)
+    let gate = FailureGate()
+    let client = catalog(host: "cancel.test")
+    await #expect(throws: BluemojiError.rateLimited) {
+      _ = try await client.publish(
+        did: Self.did, name: "test1", alt: "Cancelled sticker", imageData: largeSource,
+        sticker: true,
+        uploadBlob: { data in
+          if await gate.nextRole() == 1 {
+            try await gate.waitUntilCancelled(timeout: .seconds(5))
+            return Blob(
+              ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
+          }
+          try await gate.waitForFirstToBlock(timeout: .seconds(5))
+          throw BluemojiError.rateLimited
+        },
+        createRecord: { _ in
+          await gate.recordCreateRecordCall()
+          Issue.record("Unexpected createRecord after failed blob upload")
+          return try .init(
+            uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+        })
+    }
+    #expect(await gate.wasSiblingCancelled())
+    #expect(await gate.wasCreateRecordCalled() == false)
   }
 
   @Test func trendingErrorsStayDistinctFromEmptyResults() async throws {
