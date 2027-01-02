@@ -1,6 +1,11 @@
 // swift-tools-version: 6.4
 import PackageDescription
 
+let sharedSwiftSettings: [SwiftSetting] = [
+  .enableExperimentalFeature("StrictConcurrency"),
+  .treatAllWarnings(as: .error),
+]
+
 let package = Package(
   name: "BluemojiKit",
   platforms: [.iOS(.v18), .macOS(.v15)],
@@ -17,13 +22,15 @@ let package = Package(
         .product(name: "Petrel", package: "Petrel"),
         .product(name: "PetrelBluemoji", package: "PetrelBluemoji"),
         .product(name: "AdaptiveGlyphKit", package: "AdaptiveGlyphKit"),
-      ]),
+      ],
+      swiftSettings: sharedSwiftSettings),
     .testTarget(
       name: "BluemojiKitTests",
       dependencies: [
         "BluemojiKit",
         .product(name: "Petrel", package: "Petrel"),
         .product(name: "PetrelBluemoji", package: "PetrelBluemoji"),
-      ]),
+      ],
+      swiftSettings: sharedSwiftSettings),
   ]
 )
