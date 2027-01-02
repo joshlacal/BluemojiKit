@@ -278,8 +278,6 @@ public struct BluemojiCatalog: Sendable {
         return (candidate.index, .failure(error))
       }
     }
-      }
-    }
     try Task.checkCancellation()
 
     var items = [BluemojiItem]()

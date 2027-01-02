@@ -430,8 +430,6 @@ public actor BluemojiRenderer {
         resolved[key] = resolution
       }
     }
-      }
-    }
 
     guard !Task.isCancelled else {
       return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
