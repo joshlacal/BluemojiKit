@@ -2498,6 +2498,91 @@ struct BluemojiCatalogTests {
     #expect(defaultCatalog.session.delegate is BluemojiTransport.NoRedirectDelegate)
   }
 
+  @Test func defaultCatalogAndRendererShareCaches() async {
+    let defaultCatalog = BluemojiCatalog()
+    let secondCatalog = BluemojiCatalog()
+    let defaultRenderer = BluemojiRenderer()
+    let rendererCatalog = await defaultRenderer.catalog
+
+    #expect(defaultCatalog.sharesCaches(with: secondCatalog))
+    #expect(defaultCatalog.sharesCaches(with: rendererCatalog))
+
+    let otherHost = URL(string: "https://other.test")!
+    let otherHostCatalog = BluemojiCatalog(configuration: .init(host: otherHost))
+    let otherHostRenderer = BluemojiRenderer(configuration: .init(host: otherHost))
+    let otherHostRendererCatalog = await otherHostRenderer.catalog
+    #expect(defaultCatalog.sharesCaches(with: otherHostCatalog))
+    #expect(defaultCatalog.sharesCaches(with: otherHostRendererCatalog))
+
+    let customSession = TestFixtures.makeSession(protocolClasses: [CatalogProtocol.self])
+    defer { customSession.invalidateAndCancel() }
+    let customSessionCatalog = BluemojiCatalog(session: customSession)
+    let customSessionRenderer = BluemojiRenderer(session: customSession)
+    let customSessionRendererCatalog = await customSessionRenderer.catalog
+    #expect(!defaultCatalog.sharesCaches(with: customSessionCatalog))
+    #expect(!defaultCatalog.sharesCaches(with: customSessionRendererCatalog))
+    #expect(!customSessionCatalog.sharesCaches(with: customSessionRendererCatalog))
+
+    let customLimitCatalog = BluemojiCatalog(
+      recordCacheLimit: 128,
+      recordLifetime: BluemojiCatalog.defaultRecordLifetime)
+    #expect(!defaultCatalog.sharesCaches(with: customLimitCatalog))
+
+    let customRecordLifetimeCatalog = BluemojiCatalog(recordLifetime: .seconds(5))
+    #expect(!defaultCatalog.sharesCaches(with: customRecordLifetimeCatalog))
+
+    let customFailureLifetimeCatalog = BluemojiCatalog(
+      recordLifetime: BluemojiCatalog.defaultRecordLifetime,
+      failureLifetime: .seconds(5))
+    #expect(!defaultCatalog.sharesCaches(with: customFailureLifetimeCatalog))
+
+    let customVerificationRenderer = BluemojiRenderer(
+      session: BluemojiTransport.defaultSession,
+      verificationLifetime: .seconds(5))
+    let customVerificationRendererCatalog = await customVerificationRenderer.catalog
+    #expect(!defaultCatalog.sharesCaches(with: customVerificationRendererCatalog))
+
+    let customFailureRenderer = BluemojiRenderer(
+      session: BluemojiTransport.defaultSession,
+      verificationLifetime: BluemojiCatalog.defaultRecordLifetime,
+      failureLifetime: .seconds(5))
+    let customFailureRendererCatalog = await customFailureRenderer.catalog
+    #expect(!defaultCatalog.sharesCaches(with: customFailureRendererCatalog))
+  }
+
+  @Test func defaultRendererSeesSeededUploadFromDefaultCatalog() async throws {
+    let syntheticHost = URL(string: "https://seeded-\(UUID().uuidString.lowercased()).invalid")!
+    let config = BluemojiConfiguration(host: syntheticHost)
+    let defaultCatalog = BluemojiCatalog(configuration: config)
+    let defaultRenderer = BluemojiRenderer(configuration: config)
+
+    let stickerData = Self.tamperedPNG
+    let stickerCID = TestFixtures.rawSHA256CID(for: stickerData)
+    let stickerBlob = """
+      {"ref":{"$link":"\(stickerCID)"},"size":\(stickerData.count),"$type":"blob",\
+      "mimeType":"image/png"}
+      """
+    let fixtureJSON = """
+      {"uri":"\(Self.uri)","did":"\(Self.did)","name":":test1:","cid":"\(Self.cid)",\
+      "adultOnly":false,\
+      "formats":{"$type":"blue.moji.collection.item#formats_v1","png_128":\(Self.blob)},\
+      "stickerFormats":{"$type":"blue.moji.collection.item#stickerFormats_v0",\
+      "png_512":\(stickerBlob)}}
+      """
+    let view = try JSONDecoder().decode(
+      BlueMojiCollectionItem.ItemView.self, from: Data(fixtureJSON.utf8))
+    let item = try #require(BluemojiItem(view, host: syntheticHost))
+    let inlineData = EnrichTests.samplePNG()
+
+    await defaultCatalog.seedUpload(item, inline: inlineData, sticker: stickerData)
+
+    let rendererCatalog = await defaultRenderer.catalog
+    let loadedInline = try await rendererCatalog.imageData(for: item)
+    let loadedSticker = try await rendererCatalog.imageData(for: item, sticker: true)
+    #expect(loadedInline == inlineData)
+    #expect(loadedSticker == stickerData)
+  }
+
   @Test func defaultTransportRefusesRedirects() async {
     RedirectProtocol.followedRedirect.withLock { $0 = false }
     let session = BluemojiTransport.makeSession(protocolClasses: [RedirectProtocol.self])
