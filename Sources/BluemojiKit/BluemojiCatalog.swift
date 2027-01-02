@@ -175,7 +175,6 @@ public struct BluemojiCatalog: Sendable {
       && recordCacheLimit == Self.defaultRecordCacheLimit
       && recordLifetime == Self.defaultRecordLifetime
       && failureLifetime == Self.defaultFailureLifetime
-      && operationLimiter == nil
     self.caches =
       usesSharedCaches
       ? .shared
@@ -433,7 +432,11 @@ public struct BluemojiCatalog: Sendable {
 
   /// Make the just-published record and pixels usable while the AppView indexes the record.
   func seedUpload(_ item: BluemojiItem, inline: Data, sticker: Data?) async {
-    let resolved = ResolvedRecord(item: item, hasConcreteDID: true)
+    let resolved = ResolvedRecord(
+      item: item,
+      verifiedItem: item.asVerifiedItem,
+      uri: item.reference.uri,
+      cid: item.reference.cid)
     let nameLookup = Lookup(
       host: configuration.host, did: item.did, name: item.name, key: item.name)
     await caches.records.insert(resolved, for: nameLookup)

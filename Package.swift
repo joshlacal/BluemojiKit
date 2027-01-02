@@ -11,7 +11,7 @@ let package = Package(
   platforms: [.iOS(.v18), .macOS(.v15)],
   products: [.library(name: "BluemojiKit", targets: ["BluemojiKit"])],
   dependencies: [
-    .package(url: "https://github.com/joshlacal/Petrel.git", from: "3.1.0"),
+    .package(url: "https://github.com/joshlacal/Petrel.git", from: "4.0.0"),
     .package(url: "https://github.com/joshlacal/PetrelBluemoji.git", from: "0.2.0"),
     // Pin landed AdaptiveGlyphKit main (contains #34 default description-scoped
     // identifier isolation) until its next tagged release.

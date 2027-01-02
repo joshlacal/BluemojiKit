@@ -431,7 +431,7 @@ struct ConcurrentEnrichTests {
     config.protocolClasses = [BatchCancelURLProtocol.self]
     let session = URLSession(configuration: config)
     defer {
-      BatchCancelURLProtocol.deliverHeld()
+      BatchCancelURLProtocol.deliverAllHeld()
       session.invalidateAndCancel()
       BatchCancelURLProtocol.reset()
     }
@@ -488,7 +488,7 @@ struct ConcurrentEnrichTests {
     config.protocolClasses = [BatchCancelURLProtocol.self]
     let session = URLSession(configuration: config)
     defer {
-      BatchCancelURLProtocol.deliverHeld()
+      BatchCancelURLProtocol.deliverAllHeld()
       session.invalidateAndCancel()
       BatchCancelURLProtocol.reset()
     }
@@ -525,9 +525,9 @@ struct ConcurrentEnrichTests {
     post1Task.cancel()
     let post1Result = await post1Task.value
     #expect(String(post1Result.characters) == post1Text)
-    #expect(BatchCancelURLProtocol.heldStopped.withLock { $0 } == 0)
+    #expect(BatchCancelURLProtocol.b1Stopped.withLock { $0 } == 0)
 
-    BatchCancelURLProtocol.deliverHeld()
+    BatchCancelURLProtocol.deliverAllHeld()
     let post2Result = await post2Task.value
     #expect(String(post2Result.characters) == "hi \u{FFFC}")
 
@@ -685,21 +685,6 @@ struct ConcurrentEnrichTests {
     }
   }
 
-  private static func waitUntil(
-    timeout: Duration = .seconds(5),
-    pollInterval: Duration = .milliseconds(5),
-    _ condition: @Sendable () async -> Bool
-  ) async throws -> Bool {
-    let deadline = ContinuousClock.now + timeout
-    while !(await condition()) {
-      if ContinuousClock.now >= deadline {
-        return false
-      }
-      try await Task.sleep(for: pollInterval)
-    }
-    return true
-  }
-
   private static func makePost(names: [String]) -> (String, [AppBskyRichtextFacet]) {
     let text = names.joined(separator: " ")
     var facets: [AppBskyRichtextFacet] = []
@@ -848,8 +833,7 @@ private final class SharedLimiterURLProtocol: URLProtocol {
   }
 }
 
-@Suite("Sliding window concurrency")
-struct SlidingWindowConcurrencyTests {
+extension ConcurrentEnrichTests {
   @Test("stalled lookup in 6-item enrich does not block items 5 and 6 on remaining slots")
   func slidingWindowEnrichContinuesPastStalledLookup() async throws {
     SlidingWindowURLProtocol.reset(heldName: ":w1:")

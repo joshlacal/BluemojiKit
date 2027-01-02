@@ -267,6 +267,8 @@ public actor BluemojiRenderer {
       glyphCache: glyphCache,
       configuration: configuration,
       catalog: catalog,
+      operationLimiter: operationLimiter,
+      forgeQueue: forgeQueue,
       makeGlyph: makeGlyph)
   }
 

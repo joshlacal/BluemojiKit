@@ -62,6 +62,17 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
       apng: inline.apng_128?.string) ?? thumbnail.string
   }
 
+  var asVerifiedItem: VerifiedItem {
+    VerifiedItem(
+      did: did,
+      name: name,
+      alt: alt,
+      adultOnly: adultOnly,
+      png128CID: inline.png_128?.string,
+      webp128CID: inline.webp_128?.string,
+      animated128CID: inline.gif_128?.string ?? inline.apng_128?.string)
+  }
+
   var animatedInlineCID: String? {
     BluemojiRenditionSelector.animated(
       gif: inline.gif_128?.string,

@@ -1150,7 +1150,7 @@ struct BluemojiCatalogTests {
     // Verify step-down chose the largest fitting candidate edge.
     if let chosenIndex = inlineCandidates.firstIndex(of: adaptedImage.width), chosenIndex > 0 {
       for largerEdge in inlineCandidates[..<chosenIndex] {
-        #expect(throws: BluemojiError.tooLarge) {
+        #expect(throws: BluemojiError.encodedImageTooLarge(limitBytes: limit)) {
           _ = try BluemojiCatalog.png(
             source, edge: largerEdge, minimumEdge: largerEdge, limit: limit)
         }
@@ -1225,7 +1225,7 @@ struct BluemojiCatalogTests {
     // When every candidate including the floor exceeds the budget, throws tooLarge
     // only after checking all candidates down to the floor.
     var allOversizedEvaluated = [Int]()
-    #expect(throws: BluemojiError.tooLarge) {
+    #expect(throws: BluemojiError.encodedImageTooLarge(limitBytes: 500)) {
       _ = try BluemojiCatalog.selectLargestFittingPNG(
         target: 128,
         floor: 32,
@@ -1257,11 +1257,11 @@ struct BluemojiCatalogTests {
     #expect(fitImage.width >= 32)
 
     // One byte below the floor size fails with BluemojiError.tooLarge.
-    #expect(throws: BluemojiError.tooLarge) {
+    #expect(throws: BluemojiError.encodedImageTooLarge(limitBytes: floorBytes - 1)) {
       _ = try BluemojiCatalog.png(
         from: decoded, edge: 128, minimumEdge: 32, limit: floorBytes - 1, isOpaque: true)
     }
-    #expect(throws: BluemojiError.tooLarge) {
+    #expect(throws: BluemojiError.encodedImageTooLarge(limitBytes: floorBytes - 1)) {
       _ = try BluemojiCatalog.png(
         from: decoded, edge: 32, minimumEdge: 32, limit: floorBytes - 1, isOpaque: true)
     }
@@ -1323,24 +1323,28 @@ struct BluemojiCatalogTests {
     // A single transparent pixel in the decoded image preserves alpha across both renditions.
     let singleTransparentPixel = try Self.makeNoisyPNG(
       width: 512, height: 512, seed: 88, transparentPixels: [0])
-    var sent = [Data]()
+    let sentBox = Mutex<[Data]>([])
     let client = catalog(host: "concurrent-sticker.test")
     _ = try await client.publish(
       did: Self.did, name: "test1", alt: "Single transparent pixel",
       imageData: singleTransparentPixel, sticker: true,
       uploadBlob: { data in
-        sent.append(data)
+        let count = sentBox.withLock { list in
+          list.append(data)
+          return list.count
+        }
         let cid =
-          sent.count == 1
+          count == 1
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       },
       createRecord: { _ in
         try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
       })
+    let sent = sentBox.withLock { $0 }
     try #require(sent.count == 2)
-    #expect(sent[0].count <= 128_000)
-    #expect(sent[1].count <= 512_000)
+    #expect(sent.allSatisfy { $0.count <= 512_000 })
+    #expect(sent.contains { $0.count <= 128_000 })
     for data in sent {
       let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
       let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
@@ -2335,12 +2339,12 @@ struct BluemojiCatalogTests {
           uploadBlob: noUpload, createRecord: noCreate)
       }
 
-      var uploaded = [Data]()
+      let uploadedBox = Mutex<[Data]>([])
       let item = try await catalog(host: "unindexed.test").publish(
         did: Self.did, name: "test1", alt: "Animated", imageData: imageData, sticker: false,
         allowStaticFrameFallback: true,
         uploadBlob: { data in
-          uploaded.append(data)
+          uploadedBox.withLock { $0.append(data) }
           return Blob(
             ref: try ATProtoLink(cidString: Self.asset), mimeType: "image/png", size: data.count)
         },
@@ -2348,7 +2352,7 @@ struct BluemojiCatalogTests {
           try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
         })
       #expect(item.uri == Self.uri)
-      let pngData = try #require(uploaded.first)
+      let pngData = try #require(uploadedBox.withLock { $0.first })
       let uploadedSource = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
       #expect(CGImageSourceGetType(uploadedSource) as String? == UTType.png.identifier)
       #expect(CGImageSourceGetCount(uploadedSource) == 1)
@@ -2413,14 +2417,17 @@ struct BluemojiCatalogTests {
     await #expect(throws: BluemojiError.unavailable) {
       try await client.item(did: Self.did, name: ":test1:")
     }
-    var sent = [Data]()
+    let sentBox = Mutex<[Data]>([])
     let uploaded = try await client.publish(
       did: Self.did, name: "test1", alt: "Fresh sticker", imageData: sourcePNG, sticker: true,
       adultOnly: false,
       uploadBlob: { data in
-        sent.append(data)
+        let count = sentBox.withLock { list in
+          list.append(data)
+          return list.count
+        }
         let cid =
-          sent.count == 1
+          count == 1
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       },
@@ -2442,21 +2449,25 @@ struct BluemojiCatalogTests {
     let resolvedStickerView = try await client.sticker(from: .record(stickerView))
     #expect(resolvedStickerView == uploaded)
 
+    let sent = sentBox.withLock { $0 }
     let inlineBytes = try await client.imageData(for: resolvedItem)
-    #expect(inlineBytes == sent.first)
+    #expect(sent.contains(inlineBytes))
     let stickerBytes = try await client.imageData(for: resolvedSticker, sticker: true)
-    #expect(stickerBytes == sent.last)
+    #expect(sent.contains(stickerBytes))
 
     // Adult-only upload still respects allowAdult filtering on cached records.
     let adultClient = catalog(host: "unindexed.test")
-    var adultUploadCount = 0
+    let adultUploadCount = Mutex(0)
     let adultItem = try await adultClient.publish(
       did: Self.did, name: "test1", alt: "Adult sticker", imageData: sourcePNG, sticker: true,
       adultOnly: true,
       uploadBlob: { data in
-        adultUploadCount += 1
+        let count = adultUploadCount.withLock { n in
+          n += 1
+          return n
+        }
         let cid =
-          adultUploadCount == 1
+          count == 1
           ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
         return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
       },
