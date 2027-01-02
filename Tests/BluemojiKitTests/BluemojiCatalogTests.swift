@@ -1,4 +1,5 @@
 import CoreGraphics
+import Dispatch
 import Foundation
 import ImageIO
 import Petrel
@@ -780,6 +781,319 @@ struct BluemojiCatalogTests {
     // An impossibly small budget throws encodedImageTooLarge after hitting the floor.
     #expect(throws: BluemojiError.encodedImageTooLarge(limitBytes: 512)) {
       _ = try BluemojiCatalog.png(source, edge: 128, minimumEdge: 32, limit: 512)
+    }
+  }
+
+  private static func makeNoisyPNG(
+    width: Int, height: Int, seed initialSeed: UInt32, transparentPixels: Set<Int> = []
+  ) throws -> Data {
+    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let canvas = try #require(
+      CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: width * 4, space: space, bitmapInfo: format))
+    let pixels = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
+    var seed = initialSeed
+    for pixel in 0..<(width * height) {
+      if transparentPixels.contains(pixel) {
+        for channel in 0..<4 {
+          pixels[4 * pixel + channel] = 0
+        }
+        continue
+      }
+      seed = 1_664_525 &* seed &+ 1_013_904_223
+      for channel in 0..<3 {
+        pixels[4 * pixel + channel] = UInt8(truncatingIfNeeded: seed >> (8 * (channel + 1)))
+      }
+      pixels[4 * pixel + 3] = 255
+    }
+    let raw = NSMutableData()
+    let encoder = try #require(
+      CGImageDestinationCreateWithData(raw, UTType.png.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(encoder, try #require(canvas.makeImage()), nil)
+    try #require(CGImageDestinationFinalize(encoder))
+    return raw as Data
+  }
+
+  @Test func opaqueRGBAMultiPassStepDownStripsAlphaAndSelectsLargestEdge() throws {
+    let inlineCandidates = BluemojiCatalog.candidateEdges(from: 128, floor: 32)
+    #expect(inlineCandidates == [112, 96, 80, 72, 64, 56, 48, 40, 32])
+    let stickerCandidates = BluemojiCatalog.candidateEdges(from: 512, floor: 64)
+    #expect(
+      stickerCandidates == [432, 368, 312, 264, 224, 192, 160, 136, 112, 96, 80, 72, 64])
+
+    let raw = try Self.makeNoisyPNG(width: 128, height: 128, seed: 1337)
+    let source = try #require(CGImageSourceCreateWithData(raw as CFData, nil))
+
+    let limit = 16_000
+    let adapted = try BluemojiCatalog.png(source, edge: 128, minimumEdge: 32, limit: limit)
+    #expect(adapted.count <= limit)
+    let adaptedSource = try #require(CGImageSourceCreateWithData(adapted as CFData, nil))
+    let adaptedProps =
+      CGImageSourceCopyPropertiesAtIndex(adaptedSource, 0, nil) as? [CFString: Any]
+    let adaptedImage = try #require(CGImageSourceCreateImageAtIndex(adaptedSource, 0, nil))
+    #expect(inlineCandidates.contains(adaptedImage.width))
+    #expect((adaptedProps?[kCGImagePropertyHasAlpha] as? Bool) != true)
+    #expect(
+      [CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(adaptedImage.alphaInfo))
+
+    // Verify step-down chose the largest fitting candidate edge.
+    if let chosenIndex = inlineCandidates.firstIndex(of: adaptedImage.width), chosenIndex > 0 {
+      for largerEdge in inlineCandidates[..<chosenIndex] {
+        #expect(throws: BluemojiError.tooLarge) {
+          _ = try BluemojiCatalog.png(
+            source, edge: largerEdge, minimumEdge: largerEdge, limit: limit)
+        }
+      }
+    }
+  }
+
+  @Test func stepDownSelectsLargestFittingCandidateOnNonmonotonicSizes() throws {
+    // Reproduces the non-monotonic PNG size progression where 80px fits (752 bytes),
+    // 72px exceeds the budget (857 bytes), and 64px fits (726 bytes).
+    let nonmonotonicSizes: [Int: Int] = [
+      80: 752,
+      72: 857,
+      64: 726,
+    ]
+    var evaluated = [Int]()
+    let selected = try BluemojiCatalog.selectLargestFittingPNG(
+      target: 510,
+      floor: 64,
+      limit: 752,
+      render: { edge in
+        evaluated.append(edge)
+        let size = nonmonotonicSizes[edge] ?? 1000
+        return Data(repeating: UInt8(edge & 0xFF), count: size)
+      })
+    #expect(selected.count == 752)
+    #expect(evaluated.last == 80)
+    #expect(evaluated == [510, 432, 368, 312, 264, 224, 192, 160, 136, 112, 96, 80])
+
+    // A fitting candidate above an oversized floor must still be selected instead of
+    // throwing BluemojiError.tooLarge.
+    let oversizedFloorSizes: [Int: Int] = [
+      80: 752,
+      72: 857,
+      64: 900,
+    ]
+    var oversizedFloorEvaluated = [Int]()
+    let aboveOversizedFloor = try BluemojiCatalog.selectLargestFittingPNG(
+      target: 510,
+      floor: 64,
+      limit: 752,
+      render: { edge in
+        oversizedFloorEvaluated.append(edge)
+        let size = oversizedFloorSizes[edge] ?? 1000
+        return Data(repeating: UInt8(edge & 0xFF), count: size)
+      })
+    #expect(aboveOversizedFloor.count == 752)
+    #expect(oversizedFloorEvaluated.last == 80)
+
+    // With multiple non-monotonic dips, the largest fitting candidate is chosen first.
+    let multiDipSizes: [Int: Int] = [
+      128: 900,
+      112: 480,
+      96: 700,
+      80: 450,
+      72: 600,
+      32: 650,
+    ]
+    var multiDipEvaluated = [Int]()
+    let largestDip = try BluemojiCatalog.selectLargestFittingPNG(
+      target: 128,
+      floor: 32,
+      limit: 500,
+      render: { edge in
+        multiDipEvaluated.append(edge)
+        let size = multiDipSizes[edge] ?? 700
+        return Data(repeating: UInt8(edge & 0xFF), count: size)
+      })
+    #expect(largestDip.count == 480)
+    #expect(multiDipEvaluated == [128, 112])
+
+    // When every candidate including the floor exceeds the budget, throws tooLarge
+    // only after checking all candidates down to the floor.
+    var allOversizedEvaluated = [Int]()
+    #expect(throws: BluemojiError.tooLarge) {
+      _ = try BluemojiCatalog.selectLargestFittingPNG(
+        target: 128,
+        floor: 32,
+        limit: 500,
+        render: { edge in
+          allOversizedEvaluated.append(edge)
+          return Data(repeating: 0, count: 501)
+        })
+    }
+    #expect(allOversizedEvaluated == [128, 112, 96, 80, 72, 64, 56, 48, 40, 32])
+  }
+
+  @Test func stepDownExactFloorFitAndFloorFailureThrowsTooLarge() throws {
+    let raw = try Self.makeNoisyPNG(width: 128, height: 128, seed: 2025)
+    let source = try #require(CGImageSourceCreateWithData(raw as CFData, nil))
+    let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+
+    let floorData = try BluemojiCatalog.png(
+      from: decoded, edge: 32, minimumEdge: 32, limit: 128_000, isOpaque: true)
+    let floorBytes = floorData.count
+    try #require(floorBytes > 1)
+
+    // Budget matching the exact floor size succeeds.
+    let exactFit = try BluemojiCatalog.png(
+      from: decoded, edge: 128, minimumEdge: 32, limit: floorBytes, isOpaque: true)
+    #expect(exactFit.count <= floorBytes)
+    let fitSource = try #require(CGImageSourceCreateWithData(exactFit as CFData, nil))
+    let fitImage = try #require(CGImageSourceCreateImageAtIndex(fitSource, 0, nil))
+    #expect(fitImage.width >= 32)
+
+    // One byte below the floor size fails with BluemojiError.tooLarge.
+    #expect(throws: BluemojiError.tooLarge) {
+      _ = try BluemojiCatalog.png(
+        from: decoded, edge: 128, minimumEdge: 32, limit: floorBytes - 1, isOpaque: true)
+    }
+    #expect(throws: BluemojiError.tooLarge) {
+      _ = try BluemojiCatalog.png(
+        from: decoded, edge: 32, minimumEdge: 32, limit: floorBytes - 1, isOpaque: true)
+    }
+  }
+
+  @Test func stickerConcurrentEncodingRunsInParallelAndPreservesConsistentOpacity() async throws {
+    let opaqueNoisy = try Self.makeNoisyPNG(width: 512, height: 512, seed: 77)
+    let state = Mutex<(active: Int, maxActive: Int, timedOut: Bool)>((0, 0, false))
+    let rendezvousDone = Mutex(false)
+    let bothEntered = DispatchSemaphore(value: 0)
+    defer {
+      bothEntered.signal()
+      bothEntered.signal()
+    }
+
+    let (small, largeOptional) = try await BluemojiCatalog.prepareRenditions(
+      imageData: opaqueNoisy,
+      sticker: true,
+      onBeforePass: {
+        let shouldWait = rendezvousDone.withLock { done -> Bool in
+          !done
+        }
+        guard shouldWait else { return }
+        let current = state.withLock { value -> Int in
+          value.active += 1
+          if value.active > value.maxActive {
+            value.maxActive = value.active
+          }
+          return value.active
+        }
+        defer { state.withLock { $0.active -= 1 } }
+        if current >= 2 {
+          rendezvousDone.withLock { $0 = true }
+          bothEntered.signal()
+          return
+        }
+        if bothEntered.wait(timeout: .now() + .seconds(5)) == .success {
+          bothEntered.signal()
+        } else {
+          state.withLock { $0.timedOut = true }
+        }
+      })
+
+    let snapshot = state.withLock { $0 }
+    #expect(!snapshot.timedOut)
+    #expect(snapshot.maxActive >= 2)
+
+    let large = try #require(largeOptional)
+    #expect(small.count <= 128_000)
+    #expect(large.count <= 512_000)
+    for data in [small, large] {
+      let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+      let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+      let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      #expect((props?[kCGImagePropertyHasAlpha] as? Bool) != true)
+      #expect([CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo))
+    }
+
+    // A single transparent pixel in the decoded image preserves alpha across both renditions.
+    let singleTransparentPixel = try Self.makeNoisyPNG(
+      width: 512, height: 512, seed: 88, transparentPixels: [0])
+    var sent = [Data]()
+    let client = catalog(host: "concurrent-sticker.test")
+    _ = try await client.publish(
+      did: Self.did, name: "test1", alt: "Single transparent pixel",
+      imageData: singleTransparentPixel, sticker: true,
+      uploadBlob: { data in
+        sent.append(data)
+        let cid =
+          sent.count == 1
+          ? Self.asset : "bafkreigghdevmt4l5xltbnig5nfecnmy7nl7xgt6b6bprojfoxvjpclhzi"
+        return Blob(ref: try ATProtoLink(cidString: cid), mimeType: "image/png", size: data.count)
+      },
+      createRecord: { _ in
+        try .init(uri: ATProtocolURI(uriString: Self.uri), cid: CIDString(cidString: Self.cid))
+      })
+    try #require(sent.count == 2)
+    #expect(sent[0].count <= 128_000)
+    #expect(sent[1].count <= 512_000)
+    for data in sent {
+      let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+      let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+      #expect((props?[kCGImagePropertyHasAlpha] as? Bool) == true)
+    }
+  }
+
+  @Test func uploadEncodingCancelsCooperatively() async throws {
+    let noisy = try Self.makeNoisyPNG(width: 512, height: 512, seed: 314)
+    let client = catalog(host: "cancel-upload.test")
+
+    // Pre-cancelled task exits with CancellationError before any network call.
+    let preCancelled = Task {
+      while !Task.isCancelled {
+        await Task.yield()
+      }
+      return try await client.publish(
+        did: Self.did, name: "test1", alt: "Cancelled", imageData: noisy, sticker: true,
+        uploadBlob: { _ in
+          Issue.record("Unexpected uploadBlob on cancelled task")
+          throw BluemojiError.uploadFailed
+        },
+        createRecord: { _ in
+          Issue.record("Unexpected createRecord on cancelled task")
+          throw BluemojiError.uploadFailed
+        })
+    }
+    preCancelled.cancel()
+    await #expect(throws: CancellationError.self) {
+      _ = try await preCancelled.value
+    }
+
+    // In-flight cancellation during off-pool encoding stops between passes.
+    let enteredFirstPass = Mutex(false)
+    let passCount = Mutex(0)
+    let releasePass = DispatchSemaphore(value: 0)
+    defer { releasePass.signal() }
+
+    let inFlight = Task {
+      try await BluemojiCatalog.prepareRenditions(
+        imageData: noisy,
+        sticker: true,
+        onBeforePass: {
+          let isFirst = passCount.withLock { count -> Bool in
+            count += 1
+            return count == 1
+          }
+          if isFirst {
+            enteredFirstPass.withLock { $0 = true }
+            _ = releasePass.wait(timeout: .now() + .seconds(5))
+          }
+        })
+    }
+
+    while !enteredFirstPass.withLock({ $0 }) {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    inFlight.cancel()
+    releasePass.signal()
+
+    await #expect(throws: CancellationError.self) {
+      _ = try await inFlight.value
     }
   }
 
