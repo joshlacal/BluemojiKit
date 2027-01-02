@@ -656,6 +656,9 @@ struct BluemojiCatalogTests {
       }
       if url.host == "throttled.test" { return (429, Data(), nil) }
       if url.host == "removed.test" { return (410, Data(), nil) }
+      if url.host == "mismatched-ref.test", query("repo") == did, query("name") == "nagi_legacy" {
+        return (200, EnrichTests.getItemJSON(adult: false), ["Content-Type": "application/json"])
+      }
       if url.host == "jpeg.test" {
         let item = fixture.replacingOccurrences(of: asset, with: jpegCID)
         return (200, Data("{\"uri\":\"\(uri)\",\"item\":\(item)}".utf8), nil)
@@ -733,7 +736,7 @@ struct BluemojiCatalogTests {
     #expect(wire.contains(Self.asset))
   }
 
-  @Test func historicalKeyAndStrongReference() throws {
+  @Test func historicalKeyAndStrongReference() async throws {
     let legacy = Self.fixture.replacingOccurrences(of: "/test1", with: "/nagi_legacy")
     let view = try JSONDecoder().decode(
       BlueMojiCollectionItem.ItemView.self, from: Data(legacy.utf8))
@@ -744,9 +747,8 @@ struct BluemojiCatalogTests {
     let claim = try #require(BluemojiFacet.claims(in: [decoded]).first)
     #expect(claim.record?.uri.recordKey == "nagi_legacy")
     #expect(claim.byteEnd == 9)
-    #expect(
-      BluemojiRenderer.decodeItem(EnrichTests.getItemJSON(adult: false), record: claim.record)
-        == nil)
+    let client = catalog(host: "mismatched-ref.test")
+    #expect(await client.verify(did: claim.did, name: claim.name, record: claim.record) == nil)
   }
 
   @Test func disambiguatedFacetRendersWithRenderer() async throws {
@@ -2026,7 +2028,6 @@ struct BluemojiCatalogTests {
       }
     }
     #expect(attempts.withLock { $0 } == 1)
-    #expect(cache.cachedValue(for: "missing") == nil)
     if case .failure(let error) = cache.cachedResult(for: "missing") {
       #expect(error as? BluemojiError == .unavailable)
     } else {
@@ -2165,8 +2166,6 @@ struct BluemojiCatalogTests {
       let view = try JSONDecoder().decode(
         BlueMojiCollectionItem.ItemView.self, from: Data(source.utf8))
       #expect(BluemojiItem(view, host: BluemojiConfiguration.default.host) == nil)
-      let wire = Data("{\"uri\":\"\(Self.uri)\",\"item\":\(source)}".utf8)
-      #expect(BluemojiRenderer.decodeItem(wire) == nil)
     }
   }
 

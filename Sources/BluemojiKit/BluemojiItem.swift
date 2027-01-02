@@ -212,16 +212,20 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
           formats: .blueMojiEmbedStickerFormatsV0(fullSize))))
   }
 
+  static func isValidCanonicalAlias(_ name: String) -> Bool {
+    name.hasPrefix(":") && name.hasSuffix(":")
+      && name.count > 2 && name.utf8.count <= 258
+      && !name.dropFirst().dropLast().contains(":")
+      && !name.contains(where: { $0.isWhitespace || $0.isNewline })
+  }
+
   init?(_ view: BlueMojiCollectionItem.ItemView, host: URL) {
     guard (try? BluemojiConfiguration(host: host).validatedHost()) != nil,
       view.allowsDisplay, let uri = view.uri, let cid = view.cid,
       uri.collection == BlueMojiCollectionItem.typeIdentifier, uri.recordKey != nil,
       let did = try? DID(didString: uri.authority), view.did == nil || view.did == did,
       BluemojiMediaValidation.isValidPathSegment(did.didString()),
-      view.name.hasPrefix(":"), view.name.hasSuffix(":"),
-      view.name.count > 2, view.name.utf8.count <= 258,
-      !view.name.dropFirst().dropLast().contains(":"),
-      !view.name.contains(where: { $0.isWhitespace || $0.isNewline })
+      Self.isValidCanonicalAlias(view.name)
     else { return nil }
 
     guard let parsed = view.inlineFormats,
