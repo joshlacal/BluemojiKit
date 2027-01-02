@@ -20,18 +20,77 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
   private let fullSize: BlueMojiEmbedSticker.Formats_v0?
   private let host: URL
 
-  public var imageURL: URL { asset(thumbnail.string) ?? host }
-  public var stickerURL: URL? {
-    guard let cid = stickerCID else { return nil }
-    return asset(cid)
+  private enum CodingKeys: String, CodingKey {
+    case name, alt, adultOnly, reference, owner, inline, thumbnail, fullSize, host
   }
 
-  var inlineCID: String { thumbnail.string }
+  /// Reports whether the record includes any animated inline or sticker format
+  /// (`gif_128`, `apng_128`, `gif_512`, or `apng_512`).
+  public var isAnimated: Bool {
+    animatedInlineCID != nil || animatedStickerCID != nil
+  }
+
+  public var imageURL: URL { requiredAsset(inlineCID) }
+
+  /// Static-first inline image URL for Reduce Motion (`png_128`, then `webp_128`, then animated).
+  public var staticImageURL: URL { requiredAsset(staticInlineCID) }
+
+  /// Animated inline image URL when available (`gif_128`, then `apng_128`).
+  public var animatedImageURL: URL? { animatedInlineCID.flatMap(asset) }
+
+  public var stickerURL: URL? { stickerCID.flatMap(asset) }
+
+  /// Static-first sticker URL for Reduce Motion (`png_512`, then `webp_512`, then animated).
+  public var staticStickerURL: URL? { staticStickerCID.flatMap(asset) }
+
+  /// Animated sticker URL when available (`gif_512`, then `apng_512`).
+  public var animatedStickerURL: URL? { animatedStickerCID.flatMap(asset) }
+
+  var inlineCID: String {
+    BluemojiRenditionSelector.preferred(
+      png: inline.png_128?.string,
+      webp: inline.webp_128?.string,
+      gif: inline.gif_128?.string,
+      apng: inline.apng_128?.string) ?? thumbnail.string
+  }
+
+  var staticInlineCID: String {
+    BluemojiRenditionSelector.staticPreferred(
+      png: inline.png_128?.string,
+      webp: inline.webp_128?.string,
+      gif: inline.gif_128?.string,
+      apng: inline.apng_128?.string) ?? thumbnail.string
+  }
+
+  var animatedInlineCID: String? {
+    BluemojiRenditionSelector.animated(
+      gif: inline.gif_128?.string,
+      apng: inline.apng_128?.string)
+  }
+
   var stickerCID: String? {
-    guard let f = fullSize, let cid = f.png_512 ?? f.webp_512 ?? f.gif_512 ?? f.apng_512 else {
-      return nil
-    }
-    return cid.string
+    guard let fullSize else { return nil }
+    return BluemojiRenditionSelector.preferred(
+      png: fullSize.png_512?.string,
+      webp: fullSize.webp_512?.string,
+      gif: fullSize.gif_512?.string,
+      apng: fullSize.apng_512?.string)
+  }
+
+  var staticStickerCID: String? {
+    guard let fullSize else { return nil }
+    return BluemojiRenditionSelector.staticPreferred(
+      png: fullSize.png_512?.string,
+      webp: fullSize.webp_512?.string,
+      gif: fullSize.gif_512?.string,
+      apng: fullSize.apng_512?.string)
+  }
+
+  var animatedStickerCID: String? {
+    guard let fullSize else { return nil }
+    return BluemojiRenditionSelector.animated(
+      gif: fullSize.gif_512?.string,
+      apng: fullSize.apng_512?.string)
   }
 
   var verifiedItem: VerifiedItem {
@@ -42,11 +101,85 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
       adultOnly: adultOnly,
       png128CID: inline.png_128?.string,
       webp128CID: inline.webp_128?.string,
-      animated128CID: inline.gif_128?.string ?? inline.apng_128?.string)
+      animated128CID: animatedInlineCID)
   }
 
   private func asset(_ cid: String) -> URL? {
     try? BluemojiConfiguration(host: host).assetURL(did: did, cid: cid)
+  }
+
+  private func requiredAsset(_ cid: String) -> URL {
+    asset(cid)
+      ?? host
+      .appending(path: "img")
+      .appending(component: did)
+      .appending(component: cid)
+  }
+
+  private static func hasValidInlineCIDs(_ inline: BlueMojiRichtextFacet.Formats_v1) -> Bool {
+    let cids = [
+      inline.png_128, inline.webp_128, inline.gif_128, inline.apng_128,
+    ].compactMap(\.self)
+    return !cids.isEmpty
+      && cids.allSatisfy { BluemojiMediaValidation.isValidPathSegment($0.string) }
+  }
+
+  private static func hasValidStickerCIDs(_ fullSize: BlueMojiEmbedSticker.Formats_v0?) -> Bool {
+    guard let fullSize else { return true }
+    let cids = [
+      fullSize.png_512, fullSize.webp_512, fullSize.gif_512, fullSize.apng_512,
+    ].compactMap(\.self)
+    return cids.allSatisfy { BluemojiMediaValidation.isValidPathSegment($0.string) }
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let name = try container.decode(String.self, forKey: .name)
+    let alt = try container.decodeIfPresent(String.self, forKey: .alt)
+    let adultOnly = try container.decode(Bool.self, forKey: .adultOnly)
+    let reference = try container.decode(ComAtprotoRepoStrongRef.self, forKey: .reference)
+    let owner = try container.decode(DID.self, forKey: .owner)
+    let inline = try container.decode(BlueMojiRichtextFacet.Formats_v1.self, forKey: .inline)
+    let thumbnail = try container.decode(CIDString.self, forKey: .thumbnail)
+    let fullSize = try container.decodeIfPresent(
+      BlueMojiEmbedSticker.Formats_v0.self, forKey: .fullSize)
+    let host = try container.decode(URL.self, forKey: .host)
+
+    guard (try? BluemojiConfiguration(host: host).validatedHost()) != nil else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .host, in: container,
+        debugDescription: "BluemojiItem host must be an HTTPS URL with a non-empty host.")
+    }
+    guard BluemojiMediaValidation.isValidPathSegment(owner.didString()) else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .owner, in: container,
+        debugDescription: "BluemojiItem owner DID must be a valid path segment.")
+    }
+    guard BluemojiMediaValidation.isValidPathSegment(thumbnail.string) else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .thumbnail, in: container,
+        debugDescription: "BluemojiItem thumbnail CID must be a valid path segment.")
+    }
+    guard Self.hasValidInlineCIDs(inline) else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .inline, in: container,
+        debugDescription: "BluemojiItem inline formats must contain valid CID path segments.")
+    }
+    guard Self.hasValidStickerCIDs(fullSize) else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .fullSize, in: container,
+        debugDescription: "BluemojiItem sticker formats must contain valid CID path segments.")
+    }
+
+    self.name = name
+    self.alt = alt
+    self.adultOnly = adultOnly
+    self.reference = reference
+    self.owner = owner
+    self.inline = inline
+    self.thumbnail = thumbnail
+    self.fullSize = fullSize
+    self.host = host
   }
 
   /// Supply the actual byte count if you disambiguate two collections' identical aliases.
@@ -80,7 +213,8 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
   }
 
   init?(_ view: BlueMojiCollectionItem.ItemView, host: URL) {
-    guard view.allowsDisplay, let uri = view.uri, let cid = view.cid,
+    guard (try? BluemojiConfiguration(host: host).validatedHost()) != nil,
+      view.allowsDisplay, let uri = view.uri, let cid = view.cid,
       uri.collection == BlueMojiCollectionItem.typeIdentifier, uri.recordKey != nil,
       let did = try? DID(didString: uri.authority), view.did == nil || view.did == did,
       BluemojiMediaValidation.isValidPathSegment(did.didString()),
@@ -95,13 +229,19 @@ public struct BluemojiItem: Identifiable, Hashable, Codable, Sendable {
       BluemojiMediaValidation.isValidPathSegment(thumbnail.string)
     else { return nil }
     let inline = parsed.facetFormats
+    guard Self.hasValidInlineCIDs(inline) else { return nil }
+
+    let parsedFullSize: BlueMojiEmbedSticker.Formats_v0?
     if case .blueMojiCollectionItemStickerFormatsV0(let f) = view.stickerFormats {
-      fullSize = .init(
+      parsedFullSize = .init(
         png_512: f.png_512?.assetCID, webp_512: f.webp_512?.assetCID,
         gif_512: f.gif_512?.assetCID, apng_512: f.apng_512?.assetCID)
     } else {
-      fullSize = nil
+      parsedFullSize = nil
     }
+    guard Self.hasValidStickerCIDs(parsedFullSize) else { return nil }
+
+    fullSize = parsedFullSize
     owner = did
     reference = ComAtprotoRepoStrongRef(uri: uri, cid: cid)
     name = view.name
@@ -124,8 +264,14 @@ extension BlueMojiCollectionItem.ItemView {
     let gif128: CIDString?
     let apng128: CIDString?
 
-    var animated128: CIDString? { gif128 ?? apng128 }
-    var preferred: CIDString? { png128 ?? webp128 ?? animated128 }
+    var animated128: CIDString? {
+      BluemojiRenditionSelector.animated(gif: gif128, apng: apng128)
+    }
+
+    var preferred: CIDString? {
+      BluemojiRenditionSelector.preferred(
+        png: png128, webp: webp128, gif: gif128, apng: apng128)
+    }
 
     var facetFormats: BlueMojiRichtextFacet.Formats_v1 {
       BlueMojiRichtextFacet.Formats_v1(

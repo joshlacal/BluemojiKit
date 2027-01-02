@@ -1461,4 +1461,57 @@ struct EnrichTests {
     #expect(String(out.characters) == "hi \u{FFFC}")
     #expect(fetchedImagePaths.withLock { $0 } == ["/img/\(Self.did)/\(Self.webpCID)"])
   }
+
+  @Test(
+    "BluemojiItem and VerifiedItem agree on webp_128 inlineCID and share one catalog cache entry")
+  func itemAndVerifiedItemShareWebPCache() async throws {
+    defer { StubURLProtocol.headersHandler = nil }
+    let dualFormatItem = Data(
+      """
+      {"uri":"at://\(Self.did)/blue.moji.collection.item/test1","item":{"$type":"blue.moji.collection.item#itemView","uri":"at://\(Self.did)/blue.moji.collection.item/test1","cid":"bafyreigcbejsa3332dexqnqg5t5nx5d46g57u2nndfotuiwjsq3hvsmkfa","did":"\(Self.did)","name":":test1:","alt":"test1","createdAt":"2026-07-08T19:13:10.369Z","formats":{"$type":"blue.moji.collection.item#formats_v1","png_128":{"ref":{"$link":"\(Self.cid)"},"size":21278,"$type":"blob","mimeType":"image/png"},"webp_128":{"ref":{"$link":"\(Self.webpCID)"},"size":\(Self.sampleWebPData.count),"$type":"blob","mimeType":"image/webp"}},"adultOnly":false}}
+      """.utf8)
+    let fetchedImagePaths = Mutex<[String]>([])
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, dualFormatItem) }
+      if url.path.contains("/img/") {
+        fetchedImagePaths.withLock { $0.append(url.path) }
+        if url.lastPathComponent == Self.webpCID {
+          return (200, Self.sampleWebPData)
+        }
+        if url.lastPathComponent == Self.cid {
+          return (200, Self.samplePNG())
+        }
+        return (404, Data())
+      }
+      return (404, Data())
+    }
+    StubURLProtocol.headersHandler = { url in
+      if url.lastPathComponent == Self.webpCID {
+        return ["Content-Type": "image/webp"]
+      }
+      if url.lastPathComponent == Self.cid {
+        return ["Content-Type": "image/png"]
+      }
+      return ["Content-Type": "application/json"]
+    }
+
+    let catalog = BluemojiCatalog(session: Self.session())
+    let item = try await catalog.item(did: Self.did, name: ":test1:")
+    let verified = try #require(await catalog.verify(did: Self.did, name: ":test1:"))
+    #expect(item.inlineCID == Self.webpCID)
+    #expect(verified.inlineCID == Self.webpCID)
+    #expect(item.imageURL.path == "/img/\(Self.did)/\(Self.webpCID)")
+    #expect(item.staticImageURL.path == "/img/\(Self.did)/\(Self.cid)")
+    #expect(!item.isAnimated)
+
+    let pickerBytes = try await catalog.imageData(for: item, sticker: false)
+    #expect(pickerBytes == Self.sampleWebPData)
+
+    let verifiedCID = try #require(verified.inlineCID)
+    let verifiedURL = try catalog.configuration.assetURL(did: verified.did, cid: verifiedCID)
+    let postBytes = try await catalog.rasterData(
+      verifiedURL, expectedCID: verifiedCID, sticker: false)
+    #expect(postBytes == Self.sampleWebPData)
+    #expect(fetchedImagePaths.withLock { $0 } == ["/img/\(Self.did)/\(Self.webpCID)"])
+  }
 }
