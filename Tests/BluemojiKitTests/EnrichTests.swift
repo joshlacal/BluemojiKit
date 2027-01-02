@@ -411,6 +411,30 @@ struct EnrichTests {
     }
   }
 
+  @Test("passes logical did/cid identifier directly to AdaptiveGlyphKit without manual hashing")
+  func passesLogicalIdentifierToForge() async throws {
+    let observedIdentifiers = Mutex<[String]>([])
+    let renderer = BluemojiRenderer(
+      session: Self.session(),
+      verificationLifetime: .zero,
+      makeGlyph: { data, id, description, maxDimension in
+        observedIdentifiers.withLock { $0.append(id) }
+        return BluemojiRenderer.defaultMakeGlyph(
+          imageData: data,
+          contentIdentifier: id,
+          accessibilityDescription: description,
+          maximumDimension: maxDimension)
+      })
+    StubURLProtocol.handler = { url in
+      if url.path.contains("getItem") { return (200, Self.getItemJSON(adult: false)) }
+      return (200, Self.samplePNG())
+    }
+    let item = try #require(await renderer.verify(did: Self.did, name: ":test1:"))
+    let glyph = try #require(await renderer.glyph(for: item))
+    #expect(observedIdentifiers.withLock { $0 } == ["\(Self.did)/\(Self.cid)"])
+    #expect(glyph.contentDescription == "test1")
+  }
+
   @Test("repeating a missing alias within one post performs only one lookup")
   func repeatedMiss() async {
     let calls = Mutex(0)

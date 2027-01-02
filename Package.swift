@@ -13,7 +13,11 @@ let package = Package(
   dependencies: [
     .package(url: "https://github.com/joshlacal/Petrel.git", from: "3.1.0"),
     .package(url: "https://github.com/joshlacal/PetrelBluemoji.git", from: "0.2.0"),
-    .package(url: "https://github.com/joshlacal/AdaptiveGlyphKit.git", from: "0.1.0"),
+    // Pin landed AdaptiveGlyphKit main (contains #34 default description-scoped
+    // identifier isolation) until its next tagged release.
+    .package(
+      url: "https://github.com/joshlacal/AdaptiveGlyphKit.git",
+      revision: "19d71d9c28f893f89dd6e6ea71247aa6b7260173"),
   ],
   targets: [
     .target(

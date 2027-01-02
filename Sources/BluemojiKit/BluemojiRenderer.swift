@@ -1,5 +1,4 @@
 import AdaptiveGlyphKit
-import CryptoKit
 import Foundation
 import Petrel
 import PetrelBluemoji
@@ -607,12 +606,11 @@ public actor BluemojiRenderer {
     let url = try configuration.assetURL(did: item.did, cid: cid)
     let data = try await catalog.rasterData(url, expectedCID: cid, sticker: false)
     try Task.checkCancellation()
-    // NSAdaptiveImageGlyph also interns descriptions by identifier. Keep
-    // separate descriptions for the same blob without embedding alt text in IDs.
-    let version = Data(SHA256.hash(data: Data(key.description.utf8))).base64EncodedString()
+    // AdaptiveGlyphKit isolates TIFF DocumentName by accessibility description
+    // by default, so passing the logical identifier preserves distinct labels.
     guard
       let glyph = makeGlyph(
-        data, "\(key.identifier)/\(version)", key.description, configuration.maximumDimension)
+        data, key.identifier, key.description, configuration.maximumDimension)
     else { throw BluemojiError.invalidImage }
     return glyph
   }
