@@ -152,6 +152,8 @@ public actor BluemojiRenderer {
   let session: URLSession
   private let catalog: BluemojiCatalog
   private let glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>
+  private let operationLimiter: AsyncConcurrencyLimiter
+  private let forgeQueue: GlyphForgeQueue
   private let makeGlyph: GlyphForge
 
   public init(
@@ -172,16 +174,22 @@ public actor BluemojiRenderer {
   ) {
     self.configuration = configuration
     self.session = session
+    let operationLimiter = AsyncConcurrencyLimiter(
+      limit: configuration.maximumConcurrentOperations)
+    self.operationLimiter = operationLimiter
     self.catalog = BluemojiCatalog(
       configuration: configuration,
       session: session,
       recordCacheLimit: 1024,
       recordLifetime: verificationLifetime,
-      failureLifetime: failureLifetime)
+      failureLifetime: failureLifetime,
+      operationLimiter: operationLimiter)
     self.glyphCache = BluemojiReadCache(
       limit: 256,
       failureLifetime: failureLifetime,
       shouldCacheError: { BluemojiError.isPermanentReadFailure($0) })
+    self.forgeQueue = GlyphForgeQueue(
+      maxConcurrentForges: configuration.maximumConcurrentGlyphForges)
     self.makeGlyph = makeGlyph
   }
 
@@ -282,6 +290,8 @@ public actor BluemojiRenderer {
       glyphCache: glyphCache,
       configuration: configuration,
       catalog: catalog,
+      operationLimiter: operationLimiter,
+      forgeQueue: forgeQueue,
       makeGlyph: makeGlyph
     ).attributedString
   }
@@ -308,6 +318,8 @@ public actor BluemojiRenderer {
       glyphCache: glyphCache,
       configuration: configuration,
       catalog: catalog,
+      operationLimiter: operationLimiter,
+      forgeQueue: forgeQueue,
       makeGlyph: makeGlyph)
   }
 
@@ -320,6 +332,8 @@ public actor BluemojiRenderer {
     glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
     configuration: BluemojiConfiguration,
     catalog: BluemojiCatalog,
+    operationLimiter: AsyncConcurrencyLimiter,
+    forgeQueue: GlyphForgeQueue,
     makeGlyph: @escaping GlyphForge
   ) async -> BluemojiEnrichmentResult {
     guard !Task.isCancelled else {
@@ -342,12 +356,48 @@ public actor BluemojiRenderer {
       uniqueKeys.append(claim.key)
     }
 
+    // Resolve warm cache hits immediately without consuming limiter permits.
     var resolved: [ItemKey: KeyResolution] = [:]
-    for start in stride(from: 0, to: uniqueKeys.count, by: enrichBatchSize) {
+    var uncachedKeys: [ItemKey] = []
+    for key in uniqueKeys {
+      if let itemResult = catalog.cachedVerifiedItemResult(
+        did: key.did, name: key.name, record: key.record)
+      {
+        switch itemResult {
+        case .failure:
+          resolved[key] = .notFound
+          continue
+        case .success(let item):
+          switch policy.evaluate(item) {
+          case .gate(let reason):
+            resolved[key] = .gated(item, reason)
+            continue
+          case .allow:
+            guard let glyphKey = glyphKey(for: item) else {
+              resolved[key] = .notFound
+              continue
+            }
+            if let glyphResult = glyphCache.cachedResult(for: glyphKey) {
+              switch glyphResult {
+              case .success(let glyph):
+                resolved[key] = .rendered(item, glyph)
+              case .failure:
+                resolved[key] = .transientFailure
+              }
+              continue
+            }
+          }
+        }
+      }
+      uncachedKeys.append(key)
+    }
+
+    let batchSize = max(1, configuration.maximumConcurrentOperations)
+    for start in stride(from: 0, to: uncachedKeys.count, by: batchSize) {
       guard !Task.isCancelled else {
         return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
       }
-      let batch = uniqueKeys[start..<min(start + enrichBatchSize, uniqueKeys.count)]
+      let batch = uncachedKeys[start..<min(start + batchSize, uncachedKeys.count)]
       let batchResults = await withTaskGroup(of: (ItemKey, KeyResolution).self) { group in
         for key in batch {
           group.addTask {
@@ -368,8 +418,13 @@ public actor BluemojiRenderer {
               guard item.inlineCID != nil else { return (key, .notFound) }
               guard !Task.isCancelled,
                 let glyph = await glyph(
-                  for: item, glyphCache: glyphCache, configuration: configuration,
-                  catalog: catalog, makeGlyph: makeGlyph)
+                  for: item,
+                  glyphCache: glyphCache,
+                  configuration: configuration,
+                  catalog: catalog,
+                  operationLimiter: operationLimiter,
+                  forgeQueue: forgeQueue,
+                  makeGlyph: makeGlyph)
               else {
                 return (key, .transientFailure)
               }
@@ -429,6 +484,8 @@ public actor BluemojiRenderer {
     glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
     configuration: BluemojiConfiguration,
     catalog: BluemojiCatalog,
+    operationLimiter: AsyncConcurrencyLimiter,
+    forgeQueue: GlyphForgeQueue,
     makeGlyph: @escaping GlyphForge
   ) async {
     var seen: Set<ItemKey> = []
@@ -443,20 +500,39 @@ public actor BluemojiRenderer {
         }
       }
     }
-    guard !keys.isEmpty else { return }
 
-    for start in stride(from: 0, to: keys.count, by: enrichBatchSize) {
+    // Skip keys that are already warm in both caches so prefetch never waits
+    // on limiter permits for cached work.
+    var uncachedKeys: [ItemKey] = []
+    for key in keys {
+      if let itemResult = catalog.cachedVerifiedItemResult(
+        did: key.did, name: key.name, record: key.record)
+      {
+        guard case .success(let item) = itemResult else { continue }
+        if item.adultOnly && !allowAdult { continue }
+        guard let glyphKey = glyphKey(for: item) else { continue }
+        if glyphCache.cachedResult(for: glyphKey) != nil { continue }
+      }
+      uncachedKeys.append(key)
+    }
+    guard !uncachedKeys.isEmpty else { return }
+
+    let batchSize = max(1, configuration.maximumConcurrentOperations)
+    for start in stride(from: 0, to: uncachedKeys.count, by: batchSize) {
       if Task.isCancelled { return }
-      let batch = keys[start..<min(start + enrichBatchSize, keys.count)]
+      let batch = uncachedKeys[start..<min(start + batchSize, uncachedKeys.count)]
       await withTaskGroup(of: Void.self) { group in
         for key in batch {
           group.addTask {
+            guard !Task.isCancelled else { return }
             await prefetchItem(
               key,
               allowAdult: allowAdult,
               glyphCache: glyphCache,
               configuration: configuration,
               catalog: catalog,
+              operationLimiter: operationLimiter,
+              forgeQueue: forgeQueue,
               makeGlyph: makeGlyph)
           }
         }
@@ -470,6 +546,8 @@ public actor BluemojiRenderer {
     glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
     configuration: BluemojiConfiguration,
     catalog: BluemojiCatalog,
+    operationLimiter: AsyncConcurrencyLimiter,
+    forgeQueue: GlyphForgeQueue,
     makeGlyph: @escaping GlyphForge
   ) async {
     guard !Task.isCancelled,
@@ -477,7 +555,12 @@ public actor BluemojiRenderer {
     else { return }
     if case .gate = BluemojiLabelPolicy.default(allowAdult: allowAdult).evaluate(item) { return }
     _ = await glyph(
-      for: item, glyphCache: glyphCache, configuration: configuration, catalog: catalog,
+      for: item,
+      glyphCache: glyphCache,
+      configuration: configuration,
+      catalog: catalog,
+      operationLimiter: operationLimiter,
+      forgeQueue: forgeQueue,
       makeGlyph: makeGlyph)
   }
 
@@ -552,6 +635,16 @@ public actor BluemojiRenderer {
     return decodeItem(output, record: record)
   }
 
+  nonisolated func pendingVerificationWaiterCount(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> Int {
+    await catalog.pendingVerificationWaiterCount(did: did, name: name, record: record)
+  }
+
+  nonisolated func pendingOperationWaiterCount() -> Int {
+    operationLimiter.pendingWaiterCount
+  }
+
   // MARK: Glyph
 
   nonisolated func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
@@ -560,6 +653,8 @@ public actor BluemojiRenderer {
       glyphCache: glyphCache,
       configuration: configuration,
       catalog: catalog,
+      operationLimiter: operationLimiter,
+      forgeQueue: forgeQueue,
       makeGlyph: makeGlyph)
   }
 
@@ -568,16 +663,21 @@ public actor BluemojiRenderer {
     glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
     configuration: BluemojiConfiguration,
     catalog: BluemojiCatalog,
+    operationLimiter: AsyncConcurrencyLimiter,
+    forgeQueue: GlyphForgeQueue,
     makeGlyph: @escaping GlyphForge
   ) async -> NSAdaptiveImageGlyph? {
     guard let key = glyphKey(for: item) else { return nil }
     return try? await glyphCache.value(for: key) {
-      try await performGlyph(
-        item: item,
-        key: key,
-        configuration: configuration,
-        catalog: catalog,
-        makeGlyph: makeGlyph)
+      try await operationLimiter.withPermit {
+        try await performGlyph(
+          item: item,
+          key: key,
+          configuration: configuration,
+          catalog: catalog,
+          forgeQueue: forgeQueue,
+          makeGlyph: makeGlyph)
+      }
     }
   }
 
@@ -599,6 +699,7 @@ public actor BluemojiRenderer {
     key: GlyphKey,
     configuration: BluemojiConfiguration,
     catalog: BluemojiCatalog,
+    forgeQueue: GlyphForgeQueue,
     makeGlyph: @escaping GlyphForge
   ) async throws -> NSAdaptiveImageGlyph {
     try Task.checkCancellation()
@@ -608,9 +709,13 @@ public actor BluemojiRenderer {
     try Task.checkCancellation()
     // AdaptiveGlyphKit isolates TIFF DocumentName by accessibility description
     // by default, so passing the logical identifier preserves distinct labels.
+    let identifier = key.identifier
+    let description = key.description
+    let maximumDimension = configuration.maximumDimension
     guard
-      let glyph = makeGlyph(
-        data, key.identifier, key.description, configuration.maximumDimension)
+      let glyph = try await forgeQueue.run({
+        makeGlyph(data, identifier, description, maximumDimension)
+      })
     else { throw BluemojiError.invalidImage }
     return glyph
   }

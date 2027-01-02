@@ -144,6 +144,7 @@ public struct BluemojiCatalog: Sendable {
   }
 
   private let caches: Caches
+  private let operationLimiter: AsyncConcurrencyLimiter?
 
   public init(
     configuration: BluemojiConfiguration = .default,
@@ -159,7 +160,8 @@ public struct BluemojiCatalog: Sendable {
     session: URLSession = BluemojiTransport.defaultSession,
     recordCacheLimit: Int = 128,
     recordLifetime: Duration,
-    failureLifetime: Duration = .seconds(15)
+    failureLifetime: Duration = .seconds(15),
+    operationLimiter: AsyncConcurrencyLimiter? = nil
   ) {
     self.configuration = configuration
     self.session = session
@@ -168,6 +170,7 @@ public struct BluemojiCatalog: Sendable {
       && recordCacheLimit == 128
       && recordLifetime == .seconds(30)
       && failureLifetime == .seconds(15)
+      && operationLimiter == nil
     self.caches =
       usesSharedCaches
       ? .shared
@@ -175,6 +178,7 @@ public struct BluemojiCatalog: Sendable {
         recordCacheLimit: recordCacheLimit,
         recordLifetime: recordLifetime,
         failureLifetime: failureLifetime)
+    self.operationLimiter = operationLimiter
   }
 
   /// An empty query browses the requested account, or weekly trending items.
@@ -333,32 +337,46 @@ public struct BluemojiCatalog: Sendable {
   ) async throws -> ResolvedRecord {
     let lookup = Lookup(host: configuration.host, did: did, name: name, key: key)
     return try await caches.records.value(for: lookup) {
-      let output: BlueMojiCollectionGetItem.Output = try await read(
-        BlueMojiCollectionGetItem.typeIdentifier,
-        ["repo": did, "name": Self.lookupName(name, key: key)],
-        maximumBytes: Self.maximumVerificationBytes,
-        mapsMissingToUnavailable: true)
-      let catalogItem: BluemojiItem? = {
-        guard let item = BluemojiItem(output.item, host: configuration.host),
-          output.uri == item.reference.uri, item.did == did, item.name == name
-        else { return nil }
-        return item
-      }()
-      let verifiedItem: VerifiedItem? = {
-        guard let verified = BluemojiRenderer.decodeItem(output),
-          verified.did == did, verified.name == name
-        else { return nil }
-        return verified
-      }()
-      guard catalogItem != nil || verifiedItem != nil else {
-        throw BluemojiError.unavailable
+      let loadRecord: @Sendable () async throws -> ResolvedRecord = {
+        let output: BlueMojiCollectionGetItem.Output = try await read(
+          BlueMojiCollectionGetItem.typeIdentifier,
+          ["repo": did, "name": Self.lookupName(name, key: key)],
+          maximumBytes: Self.maximumVerificationBytes,
+          mapsMissingToUnavailable: true)
+        let catalogItem: BluemojiItem? = {
+          guard let item = BluemojiItem(output.item, host: configuration.host),
+            output.uri == item.reference.uri, item.did == did, item.name == name
+          else { return nil }
+          return item
+        }()
+        let verifiedItem: VerifiedItem? = {
+          guard let verified = BluemojiRenderer.decodeItem(output),
+            verified.did == did, verified.name == name
+          else { return nil }
+          return verified
+        }()
+        guard catalogItem != nil || verifiedItem != nil else {
+          throw BluemojiError.unavailable
+        }
+        return ResolvedRecord(
+          item: catalogItem,
+          verifiedItem: verifiedItem,
+          uri: output.uri,
+          cid: output.item.cid)
       }
-      return ResolvedRecord(
-        item: catalogItem,
-        verifiedItem: verifiedItem,
-        uri: output.uri,
-        cid: output.item.cid)
+      if let operationLimiter {
+        return try await operationLimiter.withPermit(loadRecord)
+      }
+      return try await loadRecord()
     }
+  }
+
+  func pendingVerificationWaiterCount(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async -> Int {
+    let lookup = Lookup(
+      host: configuration.host, did: did, name: name, key: record?.uri.recordKey ?? name)
+    return await caches.records.waiterCount(for: lookup)
   }
 
   private func resolve(
