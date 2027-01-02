@@ -464,7 +464,8 @@ public struct BluemojiCatalog: Sendable {
   ) async throws -> Data {
     try Task.checkCancellation()
     guard maximumBytes >= 0 else { throw BluemojiError.tooLarge }
-    let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+    request.httpShouldHandleCookies = false
     let delegate = ChunkedDownloadDelegate(
       maximumBytes: maximumBytes,
       allowedContentTypes: allowedContentTypes)
@@ -527,6 +528,23 @@ private final class ChunkedDownloadDelegate: NSObject, URLSessionDataDelegate, S
       return cont
     }
     continuation?.resume(throwing: CancellationError())
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest
+  ) async -> URLRequest? {
+    nil
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    dataTask: URLSessionDataTask,
+    willCacheResponse proposedResponse: CachedURLResponse
+  ) async -> CachedURLResponse? {
+    nil
   }
 
   func urlSession(
