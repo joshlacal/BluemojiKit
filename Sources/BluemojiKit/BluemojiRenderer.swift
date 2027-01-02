@@ -10,13 +10,106 @@ import PetrelBluemoji
   import AppKit
 #endif
 
+/// Decision produced by evaluating a ``BluemojiLabelPolicy`` against a verified item.
+public enum BluemojiModerationDecision: Sendable, Equatable {
+  /// The item may be rendered as an inline glyph.
+  case allow
+  /// The item is gated by moderation policy with the matching reason(s).
+  case gate(BluemojiGatingReason)
+}
+
+/// Why a verified Bluemoji item was gated instead of rendered.
+public struct BluemojiGatingReason: Sendable, Equatable {
+  /// Whether `adultOnly` on the verified item triggered gating.
+  public let adultOnly: Bool
+  /// Active label values (from ``VerifiedItem/labels``) that triggered gating.
+  public let matchedLabels: [String]
+
+  public init(adultOnly: Bool = false, matchedLabels: [String] = []) {
+    self.adultOnly = adultOnly
+    self.matchedLabels = matchedLabels
+  }
+}
+
+/// Caller-provided moderation policy evaluated against each verified Bluemoji item.
+public struct BluemojiLabelPolicy: Sendable {
+  private let evaluator: @Sendable (VerifiedItem) -> BluemojiModerationDecision
+
+  /// Create a policy from a custom evaluator closure.
+  public init(_ evaluator: @escaping @Sendable (VerifiedItem) -> BluemojiModerationDecision) {
+    self.evaluator = evaluator
+  }
+
+  /// Evaluate whether `item` may be rendered or should be gated.
+  public func evaluate(_ item: VerifiedItem) -> BluemojiModerationDecision {
+    evaluator(item)
+  }
+
+  /// Default policy: gates `adultOnly` items unless `allowAdult` is `true`, and gates
+  /// any item carrying active moderation labels not in `allowedLabels`.
+  public static func `default`(
+    allowAdult: Bool = false,
+    allowedLabels: Set<String> = []
+  ) -> BluemojiLabelPolicy {
+    BluemojiLabelPolicy { item in
+      let gatedByAdult = item.adultOnly && !allowAdult
+      let matched = item.activeLabelValues.filter { !allowedLabels.contains($0) }
+      if gatedByAdult || !matched.isEmpty {
+        return .gate(BluemojiGatingReason(adultOnly: gatedByAdult, matchedLabels: matched))
+      }
+      return .allow
+    }
+  }
+}
+
+/// Per-facet resolution outcome returned by
+/// ``BluemojiRenderer/enrich(_:text:facets:policy:placeholder:)``.
+public struct BluemojiFacetOutcome: Sendable, Equatable {
+  public enum Status: Sendable, Equatable {
+    /// The emoji was verified, allowed by policy, and spliced as an adaptive image glyph.
+    case rendered(VerifiedItem)
+    /// The emoji was verified but gated by policy and replaced with fallback or placeholder text.
+    case gated(VerifiedItem, reason: BluemojiGatingReason, fallbackText: String)
+    /// The emoji could not be found (e.g. 404/410) or failed verification against the source
+    /// record.
+    case notFound
+    /// A transient network, server (5xx/429), or glyph-forging failure prevented rendering.
+    case transientFailure
+  }
+
+  /// The facet claim this outcome corresponds to.
+  public let claim: BluemojiClaim
+  /// The outcome for this facet claim.
+  public let status: Status
+
+  public init(claim: BluemojiClaim, status: Status) {
+    self.claim = claim
+    self.status = status
+  }
+}
+
+/// Structured result from enriching post text with verified Bluemoji glyphs.
+public struct BluemojiEnrichmentResult: Sendable, Equatable {
+  /// The updated attributed string with rendered glyphs and gated placeholders applied.
+  public let attributedString: AttributedString
+  /// One outcome record per valid Bluemoji facet claim processed in the post.
+  public let outcomes: [BluemojiFacetOutcome]
+
+  public init(attributedString: AttributedString, outcomes: [BluemojiFacetOutcome]) {
+    self.attributedString = attributedString
+    self.outcomes = outcomes
+  }
+}
+
 /// Renders verified Bluemoji glyphs into post text.
 ///
 /// Detects `blue.moji.richtext.facet` claims, verifies each against the AppView
-/// (`blue.moji.collection.getItem`), fetches the verified blob, forges an
-/// adaptive image glyph, and splices it into the post's `AttributedString`.
-/// Every failure falls back to the `:alias:` text; nothing renders from a
-/// self-attested facet.
+/// (`blue.moji.collection.getItem`), evaluates the caller's ``BluemojiLabelPolicy``
+/// against the verified item's `adultOnly` flag and moderation `labels`, fetches the
+/// verified blob when allowed, forges an adaptive image glyph, and splices it into
+/// the post's `AttributedString`. Gated items are replaced with safe fallback text
+/// (`fallbackText` or `"◌"`) or a caller-styled placeholder; lookup and transient
+/// failures leave the `:alias:` text intact. Nothing renders from a self-attested facet.
 public actor BluemojiRenderer {
   private struct ItemKey: Hashable, Sendable {
     let did: String
@@ -31,9 +124,17 @@ public actor BluemojiRenderer {
   }
 
   private struct ValidatedClaim: Sendable {
+    let claim: BluemojiClaim
     let key: ItemKey
     let charStart: Int
     let charEnd: Int
+  }
+
+  private enum KeyResolution: Sendable {
+    case rendered(VerifiedItem, NSAdaptiveImageGlyph)
+    case gated(VerifiedItem, BluemojiGatingReason)
+    case notFound
+    case transientFailure
   }
 
   private struct Replacement {
@@ -110,6 +211,7 @@ public actor BluemojiRenderer {
     let validated = Self.validatedClaims(claims, in: text, facets: facets)
     guard !validated.isEmpty else { return (base, true) }
 
+    let policy = BluemojiLabelPolicy.default(allowAdult: allowAdult)
     var replacements: [Replacement] = []
     var isComplete = true
     for claim in validated {
@@ -121,7 +223,7 @@ public actor BluemojiRenderer {
         continue
       }
       guard case .success(let item) = itemResult else { continue }
-      if item.adultOnly && !allowAdult { continue }  // gate → keep :alias:
+      if case .gate = policy.evaluate(item) { continue }  // gate → keep :alias:
       guard let key = Self.glyphKey(for: item) else { continue }
       guard let glyphResult = glyphCache.cachedResult(for: key) else {
         isComplete = false
@@ -136,8 +238,33 @@ public actor BluemojiRenderer {
     return (Self.apply(replacements, to: base), isComplete)
   }
 
+  /// Replace `blue.moji` facet ranges in `base` with verified glyph runs or gated
+  /// placeholders according to `policy`, returning both the updated `AttributedString`
+  /// and per-facet outcome records.
+  ///
+  /// - Important: `base` must be the attributed form of `text` (same characters);
+  ///   facet byte offsets are computed against `text` and applied to `base`.
+  public func enrich(
+    _ base: AttributedString,
+    text: String,
+    facets: [AppBskyRichtextFacet],
+    policy: BluemojiLabelPolicy,
+    placeholder: (@Sendable (VerifiedItem, BluemojiGatingReason) -> AttributedString)? = nil
+  ) async -> BluemojiEnrichmentResult {
+    await Self.performEnrich(
+      base,
+      text: text,
+      facets: facets,
+      policy: policy,
+      placeholder: placeholder,
+      glyphCache: glyphCache,
+      configuration: configuration,
+      catalog: catalog,
+      makeGlyph: makeGlyph)
+  }
+
   /// Replace `blue.moji` facet ranges in `base` with verified glyph runs.
-  /// Returns `base` unchanged if nothing resolves.
+  /// Gated items are replaced with safe fallback text; unresolved items remain unchanged.
   ///
   /// - Important: `base` must be the attributed form of `text` (same characters);
   ///   facet byte offsets are computed against `text` and applied to `base`.
@@ -151,11 +278,13 @@ public actor BluemojiRenderer {
       base,
       text: text,
       facets: facets,
-      allowAdult: allowAdult,
+      policy: .default(allowAdult: allowAdult),
+      placeholder: nil,
       glyphCache: glyphCache,
       configuration: configuration,
       catalog: catalog,
-      makeGlyph: makeGlyph)
+      makeGlyph: makeGlyph
+    ).attributedString
   }
 
   /// Pre-warm verified items and glyphs for a single post so subsequent
@@ -187,20 +316,24 @@ public actor BluemojiRenderer {
     _ base: AttributedString,
     text: String,
     facets: [AppBskyRichtextFacet],
-    allowAdult: Bool,
+    policy: BluemojiLabelPolicy,
+    placeholder: (@Sendable (VerifiedItem, BluemojiGatingReason) -> AttributedString)?,
     glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>,
     configuration: BluemojiConfiguration,
     catalog: BluemojiCatalog,
     makeGlyph: @escaping GlyphForge
-  ) async -> AttributedString {
-    guard !Task.isCancelled else { return base }
-    let claims = BluemojiFacet.claims(in: facets, allowAdult: allowAdult)
-      .prefix(maximumClaimsPerPost)
+  ) async -> BluemojiEnrichmentResult {
+    guard !Task.isCancelled else {
+      return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
+    }
+    let claims = BluemojiFacet.allClaims(in: facets).prefix(maximumClaimsPerPost)
     guard !claims.isEmpty, String(base.characters).utf8.elementsEqual(text.utf8) else {
-      return base
+      return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
     }
     let validClaims = validatedClaims(claims, in: text, facets: facets)
-    guard !validClaims.isEmpty else { return base }
+    guard !validClaims.isEmpty else {
+      return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
+    }
 
     // Deduplicate lookups within this post; permanent misses stay cached for a
     // short TTL while transient failures retry on the next render.
@@ -210,54 +343,85 @@ public actor BluemojiRenderer {
       uniqueKeys.append(claim.key)
     }
 
-    var resolved: [ItemKey: NSAdaptiveImageGlyph] = [:]
+    var resolved: [ItemKey: KeyResolution] = [:]
     for start in stride(from: 0, to: uniqueKeys.count, by: enrichBatchSize) {
-      guard !Task.isCancelled else { return base }
+      guard !Task.isCancelled else {
+        return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
+      }
       let batch = uniqueKeys[start..<min(start + enrichBatchSize, uniqueKeys.count)]
-      let batchResults = await withTaskGroup(of: (ItemKey, NSAdaptiveImageGlyph?).self) { group in
+      let batchResults = await withTaskGroup(of: (ItemKey, KeyResolution).self) { group in
         for key in batch {
           group.addTask {
-            guard !Task.isCancelled,
-              let item = await verify(key, catalog: catalog),
-              !item.adultOnly || allowAdult,
-              !Task.isCancelled,
-              let glyph = await glyph(
-                for: item, glyphCache: glyphCache, configuration: configuration, catalog: catalog,
-                makeGlyph: makeGlyph)
-            else { return (key, nil) }
-            return (key, glyph)
+            guard !Task.isCancelled else { return (key, .transientFailure) }
+            let item: VerifiedItem
+            switch await verifyOutcome(key, catalog: catalog) {
+            case .success(let verified):
+              item = verified
+            case .failure(.notFound):
+              return (key, .notFound)
+            case .failure:
+              return (key, .transientFailure)
+            }
+            switch policy.evaluate(item) {
+            case .gate(let reason):
+              return (key, .gated(item, reason))
+            case .allow:
+              guard item.inlineCID != nil else { return (key, .notFound) }
+              guard !Task.isCancelled,
+                let glyph = await glyph(
+                  for: item, glyphCache: glyphCache, configuration: configuration,
+                  catalog: catalog, makeGlyph: makeGlyph)
+              else {
+                return (key, .transientFailure)
+              }
+              return (key, .rendered(item, glyph))
+            }
           }
         }
-        var results: [(ItemKey, NSAdaptiveImageGlyph?)] = []
+        var results: [(ItemKey, KeyResolution)] = []
         for await result in group {
           results.append(result)
         }
         return results
       }
-      for (key, glyph) in batchResults {
-        if let glyph {
-          resolved[key] = glyph
-        }
+      for (key, resolution) in batchResults {
+        resolved[key] = resolution
       }
     }
 
-    guard !Task.isCancelled else { return base }
-    return splice(base, claims: validClaims, resolved: resolved)
-  }
-
-  private static func splice(
-    _ base: AttributedString,
-    claims: [ValidatedClaim],
-    resolved: [ItemKey: NSAdaptiveImageGlyph]
-  ) -> AttributedString {
-    var replacements: [Replacement] = []
-    for claim in claims {
-      guard let glyph = resolved[claim.key],
-        let run = AttributedString(adaptiveImageGlyph: glyph)
-      else { continue }
-      replacements.append(Replacement(charStart: claim.charStart, charEnd: claim.charEnd, run: run))
+    guard !Task.isCancelled else {
+      return BluemojiEnrichmentResult(attributedString: base, outcomes: [])
     }
-    return apply(replacements, to: base)
+    var replacements: [Replacement] = []
+    var outcomes: [BluemojiFacetOutcome] = []
+    for validated in validClaims {
+      switch resolved[validated.key] {
+      case .rendered(let item, let glyph):
+        if let run = AttributedString(adaptiveImageGlyph: glyph) {
+          replacements.append(
+            Replacement(charStart: validated.charStart, charEnd: validated.charEnd, run: run))
+          outcomes.append(BluemojiFacetOutcome(claim: validated.claim, status: .rendered(item)))
+        } else {
+          outcomes.append(BluemojiFacetOutcome(claim: validated.claim, status: .transientFailure))
+        }
+      case .gated(let item, let reason):
+        let fallback = item.effectiveFallbackText
+        let run = placeholder?(item, reason) ?? AttributedString(fallback)
+        replacements.append(
+          Replacement(charStart: validated.charStart, charEnd: validated.charEnd, run: run))
+        outcomes.append(
+          BluemojiFacetOutcome(
+            claim: validated.claim,
+            status: .gated(item, reason: reason, fallbackText: fallback)))
+      case .notFound:
+        outcomes.append(BluemojiFacetOutcome(claim: validated.claim, status: .notFound))
+      case .transientFailure, nil:
+        outcomes.append(BluemojiFacetOutcome(claim: validated.claim, status: .transientFailure))
+      }
+    }
+    return BluemojiEnrichmentResult(
+      attributedString: apply(replacements, to: base),
+      outcomes: outcomes)
   }
 
   private static func performPrefetch(
@@ -312,7 +476,7 @@ public actor BluemojiRenderer {
     guard !Task.isCancelled,
       let item = await verify(key, catalog: catalog)
     else { return }
-    if item.adultOnly && !allowAdult { return }
+    if case .gate = BluemojiLabelPolicy.default(allowAdult: allowAdult).evaluate(item) { return }
     _ = await glyph(
       for: item, glyphCache: glyphCache, configuration: configuration, catalog: catalog,
       makeGlyph: makeGlyph)
@@ -328,6 +492,11 @@ public actor BluemojiRenderer {
       catalog: catalog)
   }
 
+  private enum VerifyResult: Sendable {
+    case success(VerifiedItem)
+    case failure(BluemojiFacetOutcome.Status)
+  }
+
   private static func verify(
     _ key: ItemKey,
     catalog: BluemojiCatalog
@@ -335,13 +504,32 @@ public actor BluemojiRenderer {
     await catalog.verify(did: key.did, name: key.name, record: key.record)
   }
 
-  /// Decode a `getItem` response body into a ``VerifiedItem``. Returns `nil` if the
-  /// body is unusable or the record lacks a concrete `did` (unverifiable).
-  static func decodeItem(_ data: Data, record: ComAtprotoRepoStrongRef? = nil) -> VerifiedItem? {
-    guard let output = try? JSONDecoder().decode(BlueMojiCollectionGetItem.Output.self, from: data)
-    else { return nil }
+  private static func verifyOutcome(
+    _ key: ItemKey,
+    catalog: BluemojiCatalog
+  ) async -> VerifyResult {
+    do {
+      let item = try await catalog.verifyItem(
+        did: key.did, name: key.name, record: key.record)
+      return .success(item)
+    } catch BluemojiError.unavailable {
+      return .failure(.notFound)
+    } catch is DecodingError {
+      return .failure(.notFound)
+    } catch {
+      return .failure(.transientFailure)
+    }
+  }
+
+  /// Decode a `getItem` output into a ``VerifiedItem``. Returns `nil` if the
+  /// view has malformed moderation fields or lacks a concrete `did` (unverifiable).
+  static func decodeItem(
+    _ output: BlueMojiCollectionGetItem.Output,
+    record: ComAtprotoRepoStrongRef? = nil
+  ) -> VerifiedItem? {
     let view = output.item
-    guard view.allowsDisplay, let did = view.did?.didString(), output.uri.authority == did,
+    guard view.hasValidModerationFields, let did = view.did?.didString(),
+      output.uri.authority == did,
       output.uri.collection == BlueMojiCollectionItem.typeIdentifier,
       view.uri == nil || output.uri == view.uri,
       record == nil || (output.uri == record?.uri && view.cid == record?.cid)
@@ -350,9 +538,19 @@ public actor BluemojiRenderer {
     return VerifiedItem(
       did: did, name: view.name, alt: view.alt,
       adultOnly: view.adultOnly ?? false,
+      labels: view.labels ?? [],
+      fallbackText: view.fallbackText,
       png128CID: parsed?.png128?.string,
       webp128CID: parsed?.webp128?.string,
       animated128CID: parsed?.animated128?.string)
+  }
+
+  /// Decode a `getItem` response body into a ``VerifiedItem``. Returns `nil` if the
+  /// body is unusable, has malformed moderation fields, or lacks a concrete `did` (unverifiable).
+  static func decodeItem(_ data: Data, record: ComAtprotoRepoStrongRef? = nil) -> VerifiedItem? {
+    guard let output = try? JSONDecoder().decode(BlueMojiCollectionGetItem.Output.self, from: data)
+    else { return nil }
+    return decodeItem(output, record: record)
   }
 
   // MARK: Glyph
@@ -511,7 +709,8 @@ public actor BluemojiRenderer {
         matchesAliasSpan(text[start.index..<end.index], claimName: claim.name)
       else { continue }
       let key = ItemKey(did: claim.did, name: claim.name, record: claim.record)
-      validated.append(ValidatedClaim(key: key, charStart: start.offset, charEnd: end.offset))
+      validated.append(
+        ValidatedClaim(claim: claim, key: key, charStart: start.offset, charEnd: end.offset))
     }
     return validated
   }

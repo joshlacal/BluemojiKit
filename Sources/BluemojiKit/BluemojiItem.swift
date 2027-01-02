@@ -152,9 +152,16 @@ extension BlueMojiCollectionItem.ItemView {
     }
   }
 
-  // Current AppView projections carry adultOnly. Petrel preserves future fields
-  // and malformed optionals in extraFields. Never silently drop a warning.
+  /// Whether wire moderation fields (`adultOnly`, `labels`) decoded cleanly without
+  /// degrading into `extraFields`. Malformed moderation fields always fail closed.
+  var hasValidModerationFields: Bool {
+    extraFields["adultOnly"] == nil && extraFields["labels"] == nil
+  }
+
+  /// Conservative check for catalog surfaces that do not render label warnings:
+  /// requires valid moderation fields and no active moderation labels.
   var allowsDisplay: Bool {
-    BluemojiFacet.allowsDisplay(extraFields, allowAdult: nil)
+    guard hasValidModerationFields else { return false }
+    return (labels ?? []).activeLabelValues.isEmpty
   }
 }

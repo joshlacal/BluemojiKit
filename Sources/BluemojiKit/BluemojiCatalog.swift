@@ -74,8 +74,10 @@ public struct BluemojiCatalog: Sendable {
   }
 
   private struct ResolvedRecord: Sendable {
-    let item: BluemojiItem
-    let hasConcreteDID: Bool
+    let item: BluemojiItem?
+    let verifiedItem: VerifiedItem?
+    let uri: ATProtocolURI
+    let cid: CIDString?
   }
 
   private struct Caches: Sendable {
@@ -192,6 +194,9 @@ public struct BluemojiCatalog: Sendable {
         for (index, row) in batch.enumerated() {
           let ref = row.emoji
           guard allowAdult || ref.adultOnly != true,
+            ref.extraFields["adultOnly"] == nil,
+            ref.extraFields["labels"] == nil,
+            (ref.labels ?? []).activeLabelValues.isEmpty,
             ref.uri.collection == BlueMojiCollectionItem.typeIdentifier,
             let key = ref.uri.recordKey
           else { continue }
@@ -231,16 +236,21 @@ public struct BluemojiCatalog: Sendable {
   func verify(
     did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
   ) async -> VerifiedItem? {
+    try? await verifyItem(did: did, name: name, record: record)
+  }
+
+  func verifyItem(
+    did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
+  ) async throws -> VerifiedItem {
     if let record, !record.isValidBluemojiItem(for: did) {
-      return nil
+      throw BluemojiError.unavailable
     }
     let key = record?.uri.recordKey ?? name
-    guard
-      let item = try? await resolve(
-        did: did, name: name, key: key, allowAdult: true, requireConcreteDID: true),
-      record == nil || (record?.uri == item.reference.uri && record?.cid == item.reference.cid)
-    else { return nil }
-    return item.verifiedItem
+    let resolved = try await resolveRecord(did: did, name: name, key: key)
+    guard let item = resolved.verifiedItem,
+      record == nil || (record?.uri == resolved.uri && record?.cid == resolved.cid)
+    else { throw BluemojiError.unavailable }
+    return item
   }
 
   func cachedVerifiedItem(
@@ -264,35 +274,53 @@ public struct BluemojiCatalog: Sendable {
     case .failure(let error):
       return .failure(error)
     case .success(let resolved):
-      guard resolved.hasConcreteDID,
-        record == nil
-          || (record?.uri == resolved.item.reference.uri
-            && record?.cid == resolved.item.reference.cid)
+      guard let item = resolved.verifiedItem,
+        record == nil || (record?.uri == resolved.uri && record?.cid == resolved.cid)
       else { return .failure(BluemojiError.unavailable) }
-      return .success(resolved.item.verifiedItem)
+      return .success(item)
     }
   }
 
-  private func resolve(
-    did: String, name: String, key: String, allowAdult: Bool, requireConcreteDID: Bool = false
-  ) async throws -> BluemojiItem {
+  private func resolveRecord(
+    did: String, name: String, key: String
+  ) async throws -> ResolvedRecord {
     let lookup = Lookup(host: configuration.host, did: did, name: name, key: key)
-    let resolved = try await caches.records.value(for: lookup) {
+    return try await caches.records.value(for: lookup) {
       let output: BlueMojiCollectionGetItem.Output = try await read(
         BlueMojiCollectionGetItem.typeIdentifier,
         ["repo": did, "name": Self.lookupName(name, key: key)],
         maximumBytes: Self.maximumVerificationBytes)
-      let hasConcreteDID = output.item.did != nil
-      guard !requireConcreteDID || hasConcreteDID,
-        let item = BluemojiItem(output.item, host: configuration.host),
-        output.uri == item.reference.uri, item.did == did, item.name == name
-      else { throw BluemojiError.unavailable }
-      return ResolvedRecord(item: item, hasConcreteDID: hasConcreteDID)
+      let catalogItem: BluemojiItem? = {
+        guard let item = BluemojiItem(output.item, host: configuration.host),
+          output.uri == item.reference.uri, item.did == did, item.name == name
+        else { return nil }
+        return item
+      }()
+      let verifiedItem: VerifiedItem? = {
+        guard let verified = BluemojiRenderer.decodeItem(output),
+          verified.did == did, verified.name == name
+        else { return nil }
+        return verified
+      }()
+      guard catalogItem != nil || verifiedItem != nil else {
+        throw BluemojiError.unavailable
+      }
+      return ResolvedRecord(
+        item: catalogItem,
+        verifiedItem: verifiedItem,
+        uri: output.uri,
+        cid: output.item.cid)
     }
-    guard !requireConcreteDID || resolved.hasConcreteDID,
-      allowAdult || !resolved.item.adultOnly
-    else { throw BluemojiError.unavailable }
-    return resolved.item
+  }
+
+  private func resolve(
+    did: String, name: String, key: String, allowAdult: Bool
+  ) async throws -> BluemojiItem {
+    let resolved = try await resolveRecord(did: did, name: name, key: key)
+    guard let item = resolved.item, allowAdult || !item.adultOnly else {
+      throw BluemojiError.unavailable
+    }
+    return item
   }
 
   /// Fetch only media from the verified source. A labeled AppView projection
