@@ -44,12 +44,12 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
     case .unauthorized:
       "Your account doesn’t have permission to create this Bluemoji. Sign in again or check your account permissions."
     case .duplicateName: "You already have a Bluemoji with this name. Choose a different name."
-    case .rateLimited: "Too many upload requests. Wait a moment and try again."
+    case .rateLimited: "Too many requests. Wait a moment and try again."
     case .serverError(let statusCode, let reason):
       if let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
-        "Couldn’t create this Bluemoji (HTTP \(statusCode): \(reason))."
+        "The Bluemoji service returned an error (HTTP \(statusCode): \(reason))."
       } else {
-        "Couldn’t create this Bluemoji (HTTP \(statusCode))."
+        "The Bluemoji service returned an error (HTTP \(statusCode))."
       }
     }
   }
@@ -76,9 +76,28 @@ public enum BluemojiError: Error, LocalizedError, Equatable, Sendable {
 public struct BluemojiCatalog: Sendable {
   static let maximumMetadataBytes = 2_000_000
   static let maximumVerificationBytes = 65_536
+  static let maximumSearchQueryUTF8Bytes = 100
 
   let configuration: BluemojiConfiguration
   let session: URLSession
+
+  static func truncatedSearchQuery(
+    _ query: String, maxUTF8Bytes: Int = maximumSearchQueryUTF8Bytes
+  ) -> String {
+    guard maxUTF8Bytes > 0 else { return "" }
+    if query.utf8.count <= maxUTF8Bytes { return query }
+    var result = ""
+    var byteCount = 0
+    for character in query {
+      let characterBytes = character.utf8.count
+      if byteCount + characterBytes > maxUTF8Bytes {
+        break
+      }
+      result.append(character)
+      byteCount += characterBytes
+    }
+    return result
+  }
 
   // getItem consumes an alias and derives its record key. Literal xn-- keys
   // are reserved and fail validation. Keep historical noncanonical keys intact.
@@ -169,9 +188,14 @@ public struct BluemojiCatalog: Sendable {
       }
       return try await trending(allowAdult: allowAdult)
     }
+    let truncated = Self.truncatedSearchQuery(q)
+    guard !truncated.isEmpty else {
+      return BluemojiPage(items: [], cursor: nil)
+    }
     let output: BlueMojiCollectionSearchItems.Output = try await read(
       BlueMojiCollectionSearchItems.typeIdentifier,
-      ["q": String(q.prefix(100)), "repo": repo, "cursor": cursor, "limit": "50"])
+      ["q": truncated, "repo": repo, "cursor": cursor, "limit": "50"],
+      mapsMissingToUnavailable: false)
     return page(output.items, repo: repo, cursor: output.cursor, allowAdult: allowAdult)
   }
 
@@ -180,7 +204,8 @@ public struct BluemojiCatalog: Sendable {
   ) async throws -> BluemojiPage {
     let output: BlueMojiCollectionListCollection.Output = try await read(
       BlueMojiCollectionListCollection.typeIdentifier,
-      ["repo": repo, "cursor": cursor, "reverse": "true", "limit": "50"])
+      ["repo": repo, "cursor": cursor, "reverse": "true", "limit": "50"],
+      mapsMissingToUnavailable: false)
     return page(output.items, repo: repo, cursor: output.cursor, allowAdult: allowAdult)
   }
 
@@ -204,7 +229,8 @@ public struct BluemojiCatalog: Sendable {
   // small, bounded window in parallel and preserve the server's ranking.
   private func trending(allowAdult: Bool) async throws -> BluemojiPage {
     let output: BlueMojiFeedGetTrending.Output = try await read(
-      BlueMojiFeedGetTrending.typeIdentifier, ["limit": "12"])
+      BlueMojiFeedGetTrending.typeIdentifier, ["limit": "12"],
+      mapsMissingToUnavailable: false)
     var items = [BluemojiItem]()
     var firstError: Error?
     let candidates = output.items.prefix(12)
@@ -310,7 +336,8 @@ public struct BluemojiCatalog: Sendable {
       let output: BlueMojiCollectionGetItem.Output = try await read(
         BlueMojiCollectionGetItem.typeIdentifier,
         ["repo": did, "name": Self.lookupName(name, key: key)],
-        maximumBytes: Self.maximumVerificationBytes)
+        maximumBytes: Self.maximumVerificationBytes,
+        mapsMissingToUnavailable: true)
       let catalogItem: BluemojiItem? = {
         guard let item = BluemojiItem(output.item, host: configuration.host),
           output.uri == item.reference.uri, item.did == did, item.name == name
@@ -434,7 +461,8 @@ public struct BluemojiCatalog: Sendable {
   private func checkedRaster(_ url: URL, expectedCID: String, limit: Int) async throws -> Data {
     let data = try await download(
       url, maximumBytes: limit,
-      allowedContentTypes: BluemojiMediaValidation.allowedRasterContentTypes)
+      allowedContentTypes: BluemojiMediaValidation.allowedRasterContentTypes,
+      mapsMissingToUnavailable: true)
     guard BluemojiMediaValidation.matchesCID(data, expectedCID: expectedCID),
       let source = CGImageSourceCreateWithData(data as CFData, nil),
       let imageType = CGImageSourceGetType(source),
@@ -450,17 +478,20 @@ public struct BluemojiCatalog: Sendable {
   private func read<T: Decodable>(
     _ method: String,
     _ params: [String: String?],
-    maximumBytes: Int = Self.maximumMetadataBytes
+    maximumBytes: Int = Self.maximumMetadataBytes,
+    mapsMissingToUnavailable: Bool = false
   ) async throws -> T {
     let url = try configuration.requestURL(method, params)
-    let data = try await download(url, maximumBytes: maximumBytes)
+    let data = try await download(
+      url, maximumBytes: maximumBytes, mapsMissingToUnavailable: mapsMissingToUnavailable)
     return try JSONDecoder().decode(T.self, from: data)
   }
 
   func download(
     _ url: URL,
     maximumBytes: Int,
-    allowedContentTypes: Set<String>? = nil
+    allowedContentTypes: Set<String>? = nil,
+    mapsMissingToUnavailable: Bool = true
   ) async throws -> Data {
     try Task.checkCancellation()
     guard maximumBytes >= 0 else { throw BluemojiError.tooLarge }
@@ -468,7 +499,8 @@ public struct BluemojiCatalog: Sendable {
     request.httpShouldHandleCookies = false
     let delegate = ChunkedDownloadDelegate(
       maximumBytes: maximumBytes,
-      allowedContentTypes: allowedContentTypes)
+      allowedContentTypes: allowedContentTypes,
+      mapsMissingToUnavailable: mapsMissingToUnavailable)
     let task = session.dataTask(with: request)
     task.delegate = delegate
 
@@ -499,11 +531,17 @@ private final class ChunkedDownloadDelegate: NSObject, URLSessionDataDelegate, S
 
   private let maximumBytes: Int
   private let allowedContentTypes: Set<String>?
+  private let mapsMissingToUnavailable: Bool
   private let state = Mutex(State())
 
-  init(maximumBytes: Int, allowedContentTypes: Set<String>?) {
+  init(
+    maximumBytes: Int,
+    allowedContentTypes: Set<String>?,
+    mapsMissingToUnavailable: Bool
+  ) {
     self.maximumBytes = maximumBytes
     self.allowedContentTypes = allowedContentTypes
+    self.mapsMissingToUnavailable = mapsMissingToUnavailable
   }
 
   func start(continuation: CheckedContinuation<Data, Error>) -> Bool {
@@ -556,11 +594,14 @@ private final class ChunkedDownloadDelegate: NSObject, URLSessionDataDelegate, S
       guard let response = response as? HTTPURLResponse else {
         return .failure(URLError(.badServerResponse))
       }
-      if [400, 404, 410].contains(response.statusCode) {
-        return .failure(BluemojiError.unavailable)
-      }
-      guard response.statusCode == 200 else {
-        return .failure(URLError(.badServerResponse))
+      if response.statusCode != 200 {
+        if mapsMissingToUnavailable && (response.statusCode == 404 || response.statusCode == 410) {
+          return .failure(BluemojiError.unavailable)
+        }
+        if response.statusCode == 429 {
+          return .failure(BluemojiError.rateLimited)
+        }
+        return .failure(BluemojiError.serverError(statusCode: response.statusCode, reason: nil))
       }
       if let allowedContentTypes {
         guard

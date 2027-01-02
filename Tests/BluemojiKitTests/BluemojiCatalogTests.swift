@@ -300,6 +300,11 @@ private final class ChunkedDownloadProtocol: URLProtocol {
         url: url, statusCode: 410, httpVersion: nil, headerFields: nil)!
       client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
       client?.urlProtocolDidFinishLoading(self)
+    case "/status-429":
+      let response = HTTPURLResponse(
+        url: url, statusCode: 429, httpVersion: nil, headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
     case "/status-500":
       let response = HTTPURLResponse(
         url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
@@ -399,6 +404,48 @@ private final class RenditionProtocol: BaseStubURLProtocol {
     default:
       return (404, Data(), nil)
     }
+  }
+}
+
+private final class SearchQueryCaptureProtocol: BaseStubURLProtocol {
+  static let capturedQueries = Mutex<[String]>([])
+
+  static func reset() {
+    capturedQueries.withLock { $0.removeAll() }
+  }
+
+  override func response(for request: URLRequest) -> (Int, Data, [String: String]?)? {
+    guard let url = request.url,
+      url.lastPathComponent == "blue.moji.collection.searchItems"
+    else { return nil }
+    let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    let query = components?.queryItems?.first { $0.name == "q" }?.value ?? ""
+    Self.capturedQueries.withLock { $0.append(query) }
+    return (200, Data("{\"items\":[]}".utf8), nil)
+  }
+}
+
+private final class StatusReadProtocol: BaseStubURLProtocol {
+  static let requestCounts = Mutex<[String: Int]>([:])
+
+  static func reset() {
+    requestCounts.withLock { $0.removeAll() }
+  }
+
+  static func count(for key: String) -> Int {
+    requestCounts.withLock { $0[key, default: 0] }
+  }
+
+  override func response(for request: URLRequest) -> (Int, Data, [String: String]?)? {
+    guard let url = request.url, let host = url.host else { return nil }
+    let key = "\(host)/\(url.lastPathComponent)"
+    Self.requestCounts.withLock { $0[key, default: 0] += 1 }
+    let prefix = "status-"
+    let suffix = ".test"
+    guard host.hasPrefix(prefix), host.hasSuffix(suffix),
+      let code = Int(host.dropFirst(prefix.count).dropLast(suffix.count))
+    else { return (500, Data(), nil) }
+    return (code, Data(), nil)
   }
 }
 
@@ -1262,15 +1309,19 @@ struct BluemojiCatalogTests {
 
     #expect(BluemojiError.unauthorized.errorDescription?.isEmpty == false)
     #expect(BluemojiError.duplicateName.errorDescription?.isEmpty == false)
-    #expect(BluemojiError.rateLimited.errorDescription?.isEmpty == false)
+    let rateLimited = try #require(BluemojiError.rateLimited.errorDescription)
+    #expect(!rateLimited.isEmpty)
+    #expect(!rateLimited.localizedCaseInsensitiveContains("upload"))
     let detailed = try #require(
       BluemojiError.serverError(statusCode: 503, reason: "Maintenance").errorDescription)
     #expect(detailed.contains("503"))
     #expect(detailed.contains("Maintenance"))
+    #expect(!detailed.localizedCaseInsensitiveContains("create"))
     let bare = try #require(
       BluemojiError.serverError(statusCode: 500, reason: nil).errorDescription)
     #expect(bare.contains("500"))
     #expect(!bare.contains(":"))
+    #expect(!bare.localizedCaseInsensitiveContains("create"))
   }
   @Test func detailedPhoto() async throws {
     // An incompressible photo with a transparent left edge. At 512×448 even
@@ -1328,7 +1379,7 @@ struct BluemojiCatalogTests {
 
   @Test func trendingErrorsStayDistinctFromEmptyResults() async throws {
     let throttled = catalog(host: "throttled.test")
-    await #expect(throws: URLError.self) { try await throttled.search(query: "") }
+    await #expect(throws: BluemojiError.rateLimited) { try await throttled.search(query: "") }
     let removed = try await catalog(host: "removed.test").search(query: "")
     #expect(removed.items.isEmpty)
   }
@@ -1396,7 +1447,7 @@ struct BluemojiCatalogTests {
     #expect(recovered == 42)
     #expect(attempts.withLock { $0 } == 2)
 
-    // Transient URLError responses are never cached and retry immediately.
+    // Transient URLError and non-permanent BluemojiError responses are never cached.
     let transientAttempts = Mutex(0)
     await #expect(throws: URLError.self) {
       try await cache.value(for: "transient") {
@@ -1410,6 +1461,27 @@ struct BluemojiCatalogTests {
     }
     #expect(retried == 7)
     #expect(transientAttempts.withLock { $0 } == 2)
+
+    for (key, transientError) in [
+      ("rate-limited", BluemojiError.rateLimited),
+      ("server-500", BluemojiError.serverError(statusCode: 500, reason: nil)),
+      ("server-400", BluemojiError.serverError(statusCode: 400, reason: nil)),
+    ] {
+      #expect(!BluemojiError.isPermanentReadFailure(transientError))
+      let count = Mutex(0)
+      await #expect(throws: transientError) {
+        try await cache.value(for: key) {
+          count.withLock { $0 += 1 }
+          throw transientError
+        }
+      }
+      let recovered = try await cache.value(for: key) {
+        count.withLock { $0 += 1 }
+        return 19
+      }
+      #expect(recovered == 19)
+      #expect(count.withLock { $0 } == 2)
+    }
 
     // CancellationError is never cached even when the predicate allows all errors.
     let permissiveCache = BluemojiReadCache<String, Int>(
@@ -2212,14 +2284,36 @@ struct BluemojiCatalogTests {
         maximumBytes: 100)
     }
 
-    for statusPath in ["/status-400", "/status-404", "/status-410"] {
+    for statusPath in ["/status-404", "/status-410"] {
       await #expect(throws: BluemojiError.unavailable) {
         try await client.download(
           URL(string: "https://chunked.test\(statusPath)")!,
           maximumBytes: 1024)
       }
     }
-    await #expect(throws: URLError.self) {
+    await #expect(throws: BluemojiError.serverError(statusCode: 404, reason: nil)) {
+      try await client.download(
+        URL(string: "https://chunked.test/status-404")!,
+        maximumBytes: 1024,
+        mapsMissingToUnavailable: false)
+    }
+    await #expect(throws: BluemojiError.serverError(statusCode: 410, reason: nil)) {
+      try await client.download(
+        URL(string: "https://chunked.test/status-410")!,
+        maximumBytes: 1024,
+        mapsMissingToUnavailable: false)
+    }
+    await #expect(throws: BluemojiError.serverError(statusCode: 400, reason: nil)) {
+      try await client.download(
+        URL(string: "https://chunked.test/status-400")!,
+        maximumBytes: 1024)
+    }
+    await #expect(throws: BluemojiError.rateLimited) {
+      try await client.download(
+        URL(string: "https://chunked.test/status-429")!,
+        maximumBytes: 1024)
+    }
+    await #expect(throws: BluemojiError.serverError(statusCode: 500, reason: nil)) {
       try await client.download(
         URL(string: "https://chunked.test/status-500")!,
         maximumBytes: 1024)
@@ -2229,6 +2323,111 @@ struct BluemojiCatalogTests {
         URL(string: "https://chunked.test/bad-mime")!,
         maximumBytes: 1024,
         allowedContentTypes: BluemojiMediaValidation.allowedRasterContentTypes)
+    }
+  }
+
+  @Test func searchQueryTruncatesByUTF8BytesOnGraphemeBoundaries() async throws {
+    let exactASCII = String(repeating: "a", count: 100)
+    #expect(BluemojiCatalog.truncatedSearchQuery(exactASCII) == exactASCII)
+    let longASCII = String(repeating: "a", count: 120)
+    #expect(BluemojiCatalog.truncatedSearchQuery(longASCII) == exactASCII)
+
+    let cjk33 = String(repeating: "漢", count: 33)
+    #expect(cjk33.utf8.count == 99)
+    #expect(BluemojiCatalog.truncatedSearchQuery(cjk33) == cjk33)
+    let cjk40 = String(repeating: "漢", count: 40)
+    let truncatedCJK = BluemojiCatalog.truncatedSearchQuery(cjk40)
+    #expect(truncatedCJK == cjk33)
+    #expect(truncatedCJK.utf8.count <= 100)
+
+    let emoji25 = String(repeating: "😀", count: 25)
+    #expect(emoji25.utf8.count == 100)
+    #expect(BluemojiCatalog.truncatedSearchQuery(emoji25) == emoji25)
+    let emoji30 = String(repeating: "😀", count: 30)
+    let truncatedEmoji = BluemojiCatalog.truncatedSearchQuery(emoji30)
+    #expect(truncatedEmoji == emoji25)
+    #expect(truncatedEmoji.utf8.count <= 100)
+
+    let zwj = "👨‍👩‍👧‍👦"
+    #expect(zwj.utf8.count == 25)
+    let boundaryZWJ = String(repeating: "a", count: 80) + zwj
+    #expect(BluemojiCatalog.truncatedSearchQuery(boundaryZWJ) == String(repeating: "a", count: 80))
+    let exactZWJ = String(repeating: "a", count: 75) + zwj
+    #expect(BluemojiCatalog.truncatedSearchQuery(exactZWJ + "x") == exactZWJ)
+    #expect(exactZWJ.utf8.count == 100)
+
+    let oversizedCluster = "a" + String(repeating: "\u{0301}", count: 50)
+    #expect(oversizedCluster.count == 1)
+    #expect(oversizedCluster.utf8.count == 101)
+    #expect(BluemojiCatalog.truncatedSearchQuery(oversizedCluster).isEmpty)
+
+    SearchQueryCaptureProtocol.reset()
+    let session = TestFixtures.makeSession(protocolClasses: [SearchQueryCaptureProtocol.self])
+    defer { session.invalidateAndCancel() }
+    let client = BluemojiCatalog(
+      configuration: .init(host: URL(string: "https://capture.test")!),
+      session: session)
+
+    let emptyPage = try await client.search(query: oversizedCluster)
+    #expect(emptyPage.items.isEmpty)
+    #expect(emptyPage.cursor == nil)
+    #expect(SearchQueryCaptureProtocol.capturedQueries.withLock { $0 }.isEmpty)
+
+    _ = try await client.search(query: cjk40)
+    _ = try await client.search(query: emoji30)
+    let sent = SearchQueryCaptureProtocol.capturedQueries.withLock { $0 }
+    #expect(sent == [cjk33, emoji25])
+  }
+
+  @Test func catalogReadsMapHTTPStatusCodesAndPreserveSingleItemNegativeCaching() async throws {
+    StatusReadProtocol.reset()
+    let session = TestFixtures.makeSession(protocolClasses: [StatusReadProtocol.self])
+    defer { session.invalidateAndCancel() }
+    func statusClient(_ code: Int) -> BluemojiCatalog {
+      BluemojiCatalog(
+        configuration: .init(host: URL(string: "https://status-\(code).test")!),
+        session: session)
+    }
+
+    for (code, expected) in [
+      (400, BluemojiError.serverError(statusCode: 400, reason: nil)),
+      (404, BluemojiError.serverError(statusCode: 404, reason: nil)),
+      (410, BluemojiError.serverError(statusCode: 410, reason: nil)),
+      (429, BluemojiError.rateLimited),
+      (500, BluemojiError.serverError(statusCode: 500, reason: nil)),
+    ] {
+      let client = statusClient(code)
+      await #expect(throws: expected) { try await client.search(query: "cat") }
+      await #expect(throws: expected) { try await client.collection(repo: Self.did) }
+      await #expect(throws: expected) { try await client.search(query: "") }
+    }
+
+    for code in [404, 410] {
+      let client = statusClient(code)
+      let key = "status-\(code).test/blue.moji.collection.getItem"
+      await #expect(throws: BluemojiError.unavailable) {
+        try await client.item(did: Self.did, name: ":test1:")
+      }
+      await #expect(throws: BluemojiError.unavailable) {
+        try await client.item(did: Self.did, name: ":test1:")
+      }
+      #expect(StatusReadProtocol.count(for: key) == 1)
+    }
+
+    for (code, expected) in [
+      (400, BluemojiError.serverError(statusCode: 400, reason: nil)),
+      (429, BluemojiError.rateLimited),
+      (500, BluemojiError.serverError(statusCode: 500, reason: nil)),
+    ] {
+      let client = statusClient(code)
+      let key = "status-\(code).test/blue.moji.collection.getItem"
+      await #expect(throws: expected) {
+        try await client.item(did: Self.did, name: ":test1:")
+      }
+      await #expect(throws: expected) {
+        try await client.item(did: Self.did, name: ":test1:")
+      }
+      #expect(StatusReadProtocol.count(for: key) == 2)
     }
   }
 
