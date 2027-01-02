@@ -129,11 +129,18 @@ public actor BluemojiRenderer {
     let charEnd: Int
   }
 
+<<<<<<< HEAD
   private enum KeyResolution: Sendable {
     case rendered(VerifiedItem, NSAdaptiveImageGlyph)
     case gated(VerifiedItem, BluemojiGatingReason)
     case notFound
     case transientFailure
+=======
+  private enum CachedResolution {
+    case hit(NSAdaptiveImageGlyph)
+    case terminalMiss
+    case needsFetch
+>>>>>>> pr-52
   }
 
   private struct Replacement {
@@ -222,24 +229,26 @@ public actor BluemojiRenderer {
     var replacements: [Replacement] = []
     var isComplete = true
     for claim in validated {
-      guard
-        let itemResult = catalog.cachedVerifiedItemResult(
-          did: claim.key.did, name: claim.key.name, record: claim.key.record)
-      else {
-        isComplete = false
+      switch Self.cachedResolution(
+        for: claim.key, allowAdult: allowAdult, catalog: catalog, glyphCache: glyphCache)
+      {
+      case .hit(let glyph):
+        if let run = AttributedString(adaptiveImageGlyph: glyph) {
+          replacements.append(
+            Replacement(charStart: claim.charStart, charEnd: claim.charEnd, run: run))
+        }
+      case .terminalMiss:
         continue
+<<<<<<< HEAD
       }
       guard case .success(let item) = itemResult else { continue }
       if case .gate = policy.evaluate(item) { continue }  // gate → keep :alias:
       guard let key = Self.glyphKey(for: item) else { continue }
       guard let glyphResult = glyphCache.cachedResult(for: key) else {
+=======
+      case .needsFetch:
+>>>>>>> pr-52
         isComplete = false
-        continue
-      }
-      guard case .success(let glyph) = glyphResult else { continue }
-      if let run = AttributedString(adaptiveImageGlyph: glyph) {
-        replacements.append(
-          Replacement(charStart: claim.charStart, charEnd: claim.charEnd, run: run))
       }
     }
     return (Self.apply(replacements, to: base), isComplete)
@@ -356,6 +365,7 @@ public actor BluemojiRenderer {
       uniqueKeys.append(claim.key)
     }
 
+<<<<<<< HEAD
     // Resolve warm cache hits immediately without consuming limiter permits.
     var resolved: [ItemKey: KeyResolution] = [:]
     var uncachedKeys: [ItemKey] = []
@@ -440,6 +450,40 @@ public actor BluemojiRenderer {
       }
       for (key, resolution) in batchResults {
         resolved[key] = resolution
+=======
+    var resolved: [ItemKey: NSAdaptiveImageGlyph] = [:]
+    var pendingKeys: [ItemKey] = []
+    for key in uniqueKeys {
+      switch cachedResolution(
+        for: key, allowAdult: allowAdult, catalog: catalog, glyphCache: glyphCache)
+      {
+      case .hit(let glyph):
+        resolved[key] = glyph
+      case .terminalMiss:
+        continue
+      case .needsFetch:
+        pendingKeys.append(key)
+      }
+    }
+
+    if !pendingKeys.isEmpty {
+      let fetched = await BoundedConcurrency.map(pendingKeys, maxConcurrency: enrichBatchSize) {
+        key -> (ItemKey, NSAdaptiveImageGlyph?) in
+        guard !Task.isCancelled,
+          let item = await verify(key, catalog: catalog),
+          !item.adultOnly || allowAdult,
+          !Task.isCancelled,
+          let glyph = await glyph(
+            for: item, glyphCache: glyphCache, configuration: configuration, catalog: catalog,
+            makeGlyph: makeGlyph)
+        else { return (key, nil) }
+        return (key, glyph)
+      }
+      for (key, glyph) in fetched {
+        if let glyph {
+          resolved[key] = glyph
+        }
+>>>>>>> pr-52
       }
     }
 
@@ -500,6 +544,7 @@ public actor BluemojiRenderer {
         }
       }
     }
+<<<<<<< HEAD
 
     // Skip keys that are already warm in both caches so prefetch never waits
     // on limiter permits for cached work.
@@ -536,8 +581,48 @@ public actor BluemojiRenderer {
               makeGlyph: makeGlyph)
           }
         }
+=======
+    guard !Task.isCancelled else { return }
+    let pendingKeys = keys.filter { key in
+      switch cachedResolution(
+        for: key, allowAdult: allowAdult, catalog: catalog, glyphCache: glyphCache)
+      {
+      case .hit, .terminalMiss:
+        return false
+      case .needsFetch:
+        return true
+>>>>>>> pr-52
       }
     }
+    guard !pendingKeys.isEmpty else { return }
+
+    await BoundedConcurrency.forEach(pendingKeys, maxConcurrency: enrichBatchSize) { key in
+      await prefetchItem(
+        key,
+        allowAdult: allowAdult,
+        glyphCache: glyphCache,
+        configuration: configuration,
+        catalog: catalog,
+        makeGlyph: makeGlyph)
+    }
+  }
+
+  private static func cachedResolution(
+    for key: ItemKey,
+    allowAdult: Bool,
+    catalog: BluemojiCatalog,
+    glyphCache: BluemojiReadCache<GlyphKey, NSAdaptiveImageGlyph>
+  ) -> CachedResolution {
+    guard
+      let itemResult = catalog.cachedVerifiedItemResult(
+        did: key.did, name: key.name, record: key.record)
+    else { return .needsFetch }
+    guard case .success(let item) = itemResult else { return .terminalMiss }
+    if item.adultOnly && !allowAdult { return .terminalMiss }  // gate → keep :alias:
+    guard let glyphKey = glyphKey(for: item) else { return .terminalMiss }
+    guard let glyphResult = glyphCache.cachedResult(for: glyphKey) else { return .needsFetch }
+    guard case .success(let glyph) = glyphResult else { return .terminalMiss }
+    return .hit(glyph)
   }
 
   private static func prefetchItem(
@@ -627,6 +712,7 @@ public actor BluemojiRenderer {
       animated128CID: parsed?.animated128?.string)
   }
 
+<<<<<<< HEAD
   /// Decode a `getItem` response body into a ``VerifiedItem``. Returns `nil` if the
   /// body is unusable, has malformed moderation fields, or lacks a concrete `did` (unverifiable).
   static func decodeItem(_ data: Data, record: ComAtprotoRepoStrongRef? = nil) -> VerifiedItem? {
@@ -635,16 +721,21 @@ public actor BluemojiRenderer {
     return decodeItem(output, record: record)
   }
 
+=======
+>>>>>>> pr-52
   nonisolated func pendingVerificationWaiterCount(
     did: String, name: String, record: ComAtprotoRepoStrongRef? = nil
   ) async -> Int {
     await catalog.pendingVerificationWaiterCount(did: did, name: name, record: record)
   }
 
+<<<<<<< HEAD
   nonisolated func pendingOperationWaiterCount() -> Int {
     operationLimiter.pendingWaiterCount
   }
 
+=======
+>>>>>>> pr-52
   // MARK: Glyph
 
   nonisolated func glyph(for item: VerifiedItem) async -> NSAdaptiveImageGlyph? {
